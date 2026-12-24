@@ -1,0 +1,17 @@
+# Allowlist for `railway up backend --path-as-root` (the CD job): upload only what
+# the Dockerfile uses, so .env, .modal.toml, weights, runs and any footage dropped in
+# backend/ never leave the machine. Gitignore syntax: `/*` ignores every top-level
+# entry, then each `!` line brings one back. A new top-level file stays out until listed.
+/*
+!/Dockerfile
+!/.dockerignore
+!/pyproject.toml
+!/alembic.ini
+!/alembic/
+!/app/
+
+# Re-exclude generated and secret files inside the allowed directories.
+**/__pycache__/
+**/*.py[cod]
+**/.env
+**/.env.*

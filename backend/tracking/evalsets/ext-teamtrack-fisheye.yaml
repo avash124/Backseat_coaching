@@ -1,0 +1,88 @@
+# EXTERNAL tracking eval set (kind: tracking), read by tracking/external_gt.py.
+# Third-party human labels (labels_status: external), NOT our own corrected labels.
+# Scores are other-domain diagnostics; regenerate with
+#   python -m tracking.external_gt prepare-teamtrack
+# The group must be listed in quarantine.yaml (pending; see TRACKER_EVAL.md).
+name: ext-teamtrack-fisheye
+kind: tracking
+labels_status: external
+labels_source: TeamTrack basketball_side_2 SportsLabKit CSV (human annotation, interpolated between keyframes);
+  converted by tracking.external_gt
+source: teamtrack
+description: 'TeamTrack basketball fisheye side view: one university game, period P3, ten consecutive
+  30 s clips (all of TeamTrack''s train/val/test splits), 10 players labeled, no referees.'
+domain: fixed fisheye panorama (6242x1080 MOT copy, 30 fps), indoor university gym, adult players; referees,
+  bench and spectators visible but unlabeled
+groups:
+- ext-teamtrack-fisheye
+sequences:
+- name: p3-fisheye-90-120
+  group: ext-teamtrack-fisheye
+  teamtrack_split: test
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/test/P3_fisheye_90-120/img1.mp4
+  video_sha256: cac337bf8526cba201651ac55f72b61226b5732c649f568461c77d446202eba4
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_90-120/gt/gt.txt
+  gt_sha256: 737cc43a38d7c9c8d338838aa75c24081c64e7d0e61bbe4610e9cb8ef43603a5
+- name: p3-fisheye-0-30
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_0-30/img1.mp4
+  video_sha256: faf6bc2a6e25c5ec9b14986127cc9a8422c6fb701959ed277574ba6a57cea4b8
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_0-30/gt/gt.txt
+  gt_sha256: f6b2f5379b4162723e5c1aba8fbb651c44fe10d1a89fb8a5193685b8cd9eda71
+- name: p3-fisheye-120-150
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_120-150/img1.mp4
+  video_sha256: 7b7d28e97490595b670708156e54f8aa2e99259b31d198a916c8157771906e98
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_120-150/gt/gt.txt
+  gt_sha256: 3e70269c792f44ad40efa82324bda82df3c0a783285bbf75dd97b1fa10da749d
+- name: p3-fisheye-150-180
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_150-180/img1.mp4
+  video_sha256: 3a0411383644dec1b6293ad83150e647d16bab15302d117426c5f92ffff339cf
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_150-180/gt/gt.txt
+  gt_sha256: ac9699c9c74dd18681509145367565ffbe25b370f83768249915366b502161be
+- name: p3-fisheye-180-210
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_180-210/img1.mp4
+  video_sha256: 8b3815857efa3d2d6d8c420d5417f50555adf6a5b46a3d4dfcf9f799be1bbd41
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_180-210/gt/gt.txt
+  gt_sha256: ee772d91de09472c4de8380d6aa44468e67c095aa521c2f1ff2629eb54fe7c9b
+- name: p3-fisheye-210-240
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_210-240/img1.mp4
+  video_sha256: 500f5931448a4008328123a6f25e9d9dda0a6327041ba76f525db1aced12eb64
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_210-240/gt/gt.txt
+  gt_sha256: cf3e92da7141e5728bb3cc0f3c37b314c29c2b1abb6be90a3d33d02473ab0859
+- name: p3-fisheye-240-270
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_240-270/img1.mp4
+  video_sha256: ab7cee53cad7bab106dad7e5cd590d6550122d41350c173f402c1ed5679a04fa
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_240-270/gt/gt.txt
+  gt_sha256: c0d4e08f001199abc5d6af5c073e048228bf422f3f120ef7facc3ba9c2381da5
+- name: p3-fisheye-270-300
+  group: ext-teamtrack-fisheye
+  teamtrack_split: train
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/train/P3_fisheye_270-300/img1.mp4
+  video_sha256: 7e5b20cfd79dce296e704bd4a0d8ad9f5e0766bddd07953102bb9dfeeb7acc14
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_270-300/gt/gt.txt
+  gt_sha256: 79663212be9d43971acef42f59e74702c0b97774001c186a8b97dce0329a70ed
+- name: p3-fisheye-30-60
+  group: ext-teamtrack-fisheye
+  teamtrack_split: val
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/val/P3_fisheye_30-60/img1.mp4
+  video_sha256: eab34db6f9717fe6f484630adea7a33e81d1c68710cd4d2111bf8b7206437ce7
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_30-60/gt/gt.txt
+  gt_sha256: 44119ba0b7b0aab02e6080070933111f09ab176102e400aec0421d9cf3151a46
+- name: p3-fisheye-60-90
+  group: ext-teamtrack-fisheye
+  teamtrack_split: val
+  video: ../datasets/external/teamtrack/data/teamtrack-mot/basketball_side_2/val/P3_fisheye_60-90/img1.mp4
+  video_sha256: 3e55e4537d8ce54475f428ef7e0c80f00e3f383d4c8f2ed7b253243d06c3310d
+  gt: ../datasets/external/teamtrack/mot/basketball_side_2/P3_fisheye_60-90/gt/gt.txt
+  gt_sha256: e1d6ea5c3f6486f78620bd8da6d6eb527ee7f18c5324261922e40b7ca375aed1

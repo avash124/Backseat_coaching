@@ -23,6 +23,7 @@ groups per split and the dataset sha256.
 """
 
 import argparse
+import json
 import shutil
 from collections import Counter
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ import yaml
 from tracking.datasets import taxonomy
 from tracking.datasets.common import (
     IMAGE_SUFFIXES,
+    LABEL_QUALITIES,
     data_yaml_text,
     dataset_names,
     dataset_sha256,
@@ -40,6 +42,7 @@ from tracking.datasets.common import (
     parse_frame_stem,
     remap_label_text,
     warn_missing_provenance,
+    worst_label_quality,
     write_manifest,
 )
 from tracking.datasets.splits import load_quarantine, quarantine_record, split_groups
@@ -101,6 +104,29 @@ def _scan(root: Path, *, labels: bool) -> tuple[dict[str, Path], dict[str, Path]
             continue
         target[path.stem] = path
     return found_labels, found_images, problems
+
+
+def detect_label_quality(root: Path) -> str:
+    """Label quality of an input folder from the metadata the labeling tools write.
+
+    `labeling import-cvat` writes import.json (status corrected) beside `labels/`;
+    `labeling sample` / `labeling teacher` write batch.json whose prelabel.status is
+    `prelabel` / `pseudo-label`. Anything else is `unknown` (pass `label_quality=`).
+    """
+    root = Path(root)
+    for directory in (root, root.parent):
+        path = directory / "import.json"
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("kind") == "cvat_import" and data.get("status") == "corrected":
+                return "corrected"
+        path = directory / "batch.json"
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            status = (data.get("prelabel") or {}).get("status")
+            if status in ("prelabel", "pseudo-label"):
+                return status
+    return "unknown"
 
 
 def _fail(message: str, items: list[str]) -> None:
@@ -171,12 +197,19 @@ def build(
     quarantine_path: Path | None = None,
     source_version: str | None = None,
     license: str | None = None,
+    label_quality: str | None = None,
 ) -> dict:
+    """`label_quality` overrides auto-detection (detect_label_quality) for every input,
+    e.g. "corrected" for a raw CVAT export that a human finished."""
     destination = Path(destination).resolve()
     if destination.exists():
         raise FileExistsError(f"Refusing to overwrite {destination}")
+    if label_quality is not None and label_quality not in LABEL_QUALITIES:
+        raise ValueError(f"label_quality must be one of {LABEL_QUALITIES}")
     names = list(taxonomy.select_classes(classes))
     frames, label_inputs = collect(inputs, image_dirs)
+    qualities = {str(li.root): label_quality or detect_label_quality(li.root)
+                 for li in label_inputs}
     class_maps = {li.root: taxonomy.class_map(SOURCE, li.names, names) for li in label_inputs}
     table = taxonomy.source_remap(SOURCE)
     for li in label_inputs:
@@ -259,6 +292,10 @@ def build(
         "dropped_boxes": dict(sorted(dropped.items())),
         "excluded_annotations": excluded,
         "oversampling": None,
+        "label_quality": {
+            "inputs": qualities,
+            "overall": worst_label_quality(qualities.values()),
+        },
         "dataset_sha256": dataset_sha256(destination),
     }
     write_manifest(destination, manifest)
@@ -283,13 +320,15 @@ def main(argv: list[str] | None = None) -> dict:
                         help="override evalsets/quarantine.yaml")
     parser.add_argument("--source-version", default=None)
     parser.add_argument("--license", default=None)
+    parser.add_argument("--label-quality", choices=LABEL_QUALITIES, default=None,
+                        help="override auto-detection, e.g. corrected for a raw CVAT export")
     args = parser.parse_args(argv)
     warn_missing_provenance(args.source_version, args.license)
     manifest = build(
         args.input, args.destination, image_dirs=args.images, classes=args.classes,
         seed=args.seed, val_fraction=args.val_fraction, test_fraction=args.test_fraction,
         quarantine_path=args.quarantine, source_version=args.source_version,
-        license=args.license,
+        license=args.license, label_quality=args.label_quality,
     )
     print(f"Built {args.destination.resolve()}")
     print(f"Groups: { {k: len(v) for k, v in manifest['groups'].items()} }")

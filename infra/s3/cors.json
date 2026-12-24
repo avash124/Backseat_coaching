@@ -1,0 +1,19 @@
+{
+  "CORSRules": [
+    {
+      "ID": "browser-uploads-parts",
+      "AllowedOrigins": ["https://YOUR-VERCEL-DOMAIN"],
+      "AllowedMethods": ["PUT"],
+      "AllowedHeaders": ["*"],
+      "ExposeHeaders": ["ETag"],
+      "MaxAgeSeconds": 3600
+    },
+    {
+      "ID": "browser-reads-overlay",
+      "AllowedOrigins": ["https://YOUR-VERCEL-DOMAIN"],
+      "AllowedMethods": ["GET", "HEAD"],
+      "ExposeHeaders": ["Content-Length", "Content-Encoding", "ETag"],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}

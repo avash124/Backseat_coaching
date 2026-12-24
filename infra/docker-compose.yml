@@ -10,11 +10,6 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
-  redis:
-    image: redis:7
-    ports:
-      - "6379:6379"
-
   # minio/minio and minio/mc are no longer published (Docker Hub repos deleted,
   # quay.io needs a login). Silo is the community fork of the MinIO server; it
   # keeps the MINIO_* variables, the `server` command and the data format.

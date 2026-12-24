@@ -1,0 +1,24 @@
+# Ball (+ hoop) detector, local GPU (RTX 4060, 8 GB). TrainConfig for tracking.training.
+# Run from backend/ with the CUDA venv:
+#   python -m tracking.datasets.ball --output ../datasets/ball/ball_v1
+#   python -m tracking.training train --config tracking/ball_requests/ball-v1-local.yaml
+# Crops are already at inference scale (datasets/ball.py), so imgsz = crop size and the
+# scale jitter stays mild: a larger imgsz would just re-enlarge the ball.
+# LICENSE: trained on E-BARD (NBA frames, rights unresolved) -> internal use only.
+data: ../datasets/ball/ball_v1/data.yaml
+model: tracking/weights/coco/yolo26s.pt
+run_name: ball-v1-s640
+output_dir: tracking/runs/ball-train
+imgsz: 640
+epochs: 12
+batch: 8
+patience: 5
+close_mosaic: 3
+augmentation:
+  scale: 0.3
+  translate: 0.1
+  mosaic: 1.0
+  fliplr: 0.5
+device: "0"
+workers: 4
+expected_dataset_sha256: b242a7e8a127f4ae8cce62780716692c9d06d92a9007b60316a61db17f654697

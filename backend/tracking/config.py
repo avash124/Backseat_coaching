@@ -123,3 +123,145 @@ class DecodeConfig(BaseModel):
     stride: Literal[1, 2] = 1
     max_seconds: float | None = Field(default=None, gt=0)
     max_frames: int | None = Field(default=None, ge=1)
+
+
+# --- Ball, ball tracking and possession (roadmap 2.3b) -------------------------------
+# Each is its own cached stage after `detect`; see ball_detect.py, ball_track.py and
+# possession.py. None of these thresholds is calibrated on labeled footage yet.
+# v1: separate small-object pass, top-k ball candidates per frame (ball_detections.jsonl).
+BALL_DETECT_VERSION = "ball-detect-v1"
+# v1: tracklets + interval selection, ballistic/holder gap fill (ball.json).
+BALL_TRACK_VERSION = "ball-track-v1"
+# v1: HMM over {holder track, in_air, unknown} (possession.json).
+POSSESSION_VERSION = "possession-v1"
+BALL_SCHEMA_VERSION = "1.0"
+# Interim ball weights until a registry `ball-detector` is promoted: stock COCO YOLO26
+# (`sports ball`, class 32). Ultralytics downloads it here on first use.
+STOCK_BALL_WEIGHTS = WEIGHTS_DIR / "coco" / "yolo26s.pt"
+
+
+class BallDetectConfig(BaseModel):
+    """Dedicated ball pass. `full` runs the whole (rescaled) frame at once; `tiled` runs
+    overlapping native-scale tiles. Frames shorter than `min_height` are upsampled first,
+    so a 6-10 px ball in 360p film reaches a size the detector can see."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    mode: Literal["full", "tiled"] = "full"
+    min_height: int = Field(default=1080, ge=32)
+    tile_size: int = Field(default=640, ge=64, multiple_of=32)
+    tile_overlap: float = Field(default=0.25, ge=0, lt=0.9)
+    # Low floor on purpose: the tracker chooses among candidates, so recall matters here.
+    confidence: float = Field(default=0.05, gt=0, lt=1)
+    top_k: int = Field(default=5, ge=1, le=50)
+    device: str = "cpu"
+    batch_size: int = Field(default=8, ge=1, le=256)
+    max_detections: int = Field(default=50, ge=1)
+
+
+class BallTrackConfig(BaseModel):
+    """Offline ball path reconstruction. Distances are in player heights (median box
+    height of the tracked people in that frame), so one setting works at 360p and 1080p."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    min_score: float = Field(default=0.08, gt=0, lt=1)
+    # A tracklet is kept only if one of its detections reaches this score.
+    confirm_score: float = Field(default=0.25, gt=0, lt=1)
+    min_tracklet_detections: int = Field(default=3, ge=1)
+    # Ball diameter / player height. Real ratio ~0.24 m / 1.9 m = 0.13.
+    size_ratio_range: tuple[float, float] = (0.03, 0.35)
+    # Fastest plausible ball (a hard pass is ~15 m/s, about 8 player heights/s).
+    max_speed_heights_per_s: float = Field(default=10.0, gt=0)
+    # Hard gate around the last observation: base + max_speed x elapsed time.
+    gate_base_heights: float = Field(default=0.25, gt=0)
+    # Kalman association gate: squared Mahalanobis distance (13.8 = 99.9% for 2 dof).
+    gate_chi2: float = Field(default=13.8, gt=0)
+    # White-noise acceleration (player heights / s^2). In flight the ball follows gravity
+    # closely; near a player it is dribbled or handled, which reverses it within frames.
+    flight_accel_std: float = Field(default=3.0, gt=0)
+    held_accel_std: float = Field(default=40.0, gt=0)
+    # Center measurement noise, in ball diameters (at least 1 px).
+    measurement_std_diameters: float = Field(default=0.25, gt=0)
+    max_coast_s: float = Field(default=0.3, gt=0)
+    # Tracklets spanning >= static_min_s that never leave a static_radius_heights disc are
+    # fixed objects (scoreboard ball icon, orange cooler, rim padding).
+    static_min_s: float = Field(default=1.5, gt=0)
+    static_radius_heights: float = Field(default=0.08, gt=0)
+    # Gaps up to this long are filled (interpolated=true); longer gaps stay missing.
+    max_gap_s: float = Field(default=1.0, ge=0)
+    # Gap ends within this distance of the same player's carry region follow that player.
+    held_distance_heights: float = Field(default=0.35, ge=0)
+    gravity_m_s2: float = Field(default=9.81, ge=0)
+    player_height_m: float = Field(default=1.9, gt=0)
+
+
+class PossessionConfig(BaseModel):
+    """HMM over per-frame states {player track, in_air, unknown}. Costs are negative
+    log-probabilities; distances are ball-to-carry-region in the holder's box heights."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    roles: tuple[str, ...] = ("player",)
+    carry_sigma: float = Field(default=0.25, gt=0)
+    # Beyond this distance a player cannot be holding the ball.
+    max_carry_distance: float = Field(default=0.9, gt=0)
+    # in_air emission rises as the nearest carry distance passes this.
+    in_air_distance: float = Field(default=0.45, gt=0)
+    # Per-frame cost of keeping a holder while the ball is not seen; with
+    # missing_unknown_cost this sets how long a holder survives an occlusion.
+    missing_hold_cost: float = Field(default=0.25, ge=0)
+    missing_unknown_cost: float = Field(default=0.0, ge=0)
+    switch_cost: float = Field(default=6.0, ge=0)  # holder -> another holder directly
+    air_cost: float = Field(default=2.0, ge=0)  # holder <-> in_air
+    unknown_cost: float = Field(default=3.0, ge=0)  # any state <-> unknown
+    # Holder segments shorter than this become in_air (if flanked by flight) or unknown.
+    min_hold_s: float = Field(default=0.2, ge=0)
+
+
+# --- Camera motion (tracking agent; see motion.py) -----------------------------------
+# v1: KLT features outside people/overlays, forward-backward check, RANSAC homography,
+# one H per processed frame (previous frame -> current frame), reset at shot cuts,
+# measured against keyframes so chained steps do not drift.
+# v2: overlay detection blurs before measuring the pan, so a sharp logo cannot hide it.
+MOTION_VERSION = "klt-keyframe-homography-v2"
+
+
+class MotionConfig(BaseModel):
+    """Frame-to-frame camera motion. Thresholds are in pixels at the estimation scale
+    (long side <= max_side) unless stated otherwise; none is calibrated on labels."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    # Frames are downscaled so the long side is at most this before feature tracking.
+    max_side: int = Field(default=640, ge=64)
+    max_corners: int = Field(default=600, ge=10)
+    quality_level: float = Field(default=0.01, gt=0, lt=1)
+    min_distance: int = Field(default=7, ge=1)
+    # Forward-backward KLT consistency, and RANSAC reprojection threshold.
+    max_flow_error: float = Field(default=1.0, gt=0)
+    ransac_threshold: float = Field(default=1.5, gt=0)
+    min_inliers: int = Field(default=25, ge=4)
+    min_inlier_ratio: float = Field(default=0.3, ge=0, le=1)
+    # Plausibility of one inter-frame step: zoom factor, corner shift as a fraction of
+    # the image diagonal, and projective distortion across the frame.
+    max_scale_change: float = Field(default=1.15, gt=1)
+    max_shift: float = Field(default=0.2, gt=0, le=1)
+    max_perspective: float = Field(default=0.08, gt=0)
+    # A new keyframe is taken when fewer than this fraction of its features remain inliers.
+    rekey_fraction: float = Field(default=0.5, gt=0, le=1)
+    # Detected people are masked out of the features, grown by this fraction of their
+    # size; boxes below the confidence are ignored.
+    people_margin: float = Field(default=0.15, ge=0)
+    people_min_confidence: float = Field(default=0.1, ge=0, le=1)
+    # Static broadcast overlays (scoreboard bug, logo), from frames sampled by seeking.
+    detect_overlays: bool = True
+    overlay_samples: int = Field(default=40, ge=3, le=500)
+    overlay_width: int = Field(default=320, ge=32)
+    # Consecutive samples count as "camera moved" above this phase-correlation shift
+    # (pixels at overlay_width); fewer moving pairs than the fraction -> no overlays.
+    overlay_min_pan_px: float = Field(default=3.0, gt=0)
+    overlay_min_moving_pairs: float = Field(default=0.2, ge=0, le=1)
+    # Gray-level standard deviation across the samples below which a pixel is static.
+    overlay_max_std: float = Field(default=6.0, gt=0)
+    overlay_min_area: float = Field(default=0.001, gt=0, lt=1)
+    overlay_padding: int = Field(default=2, ge=0)
+    # A camera whose view wanders more than this fraction of the image diagonal within
+    # a shot is reported as moving (camera_moving in the motion summary).
+    moving_wander: float = Field(default=0.02, ge=0)

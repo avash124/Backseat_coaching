@@ -33,9 +33,11 @@ from tracking.datasets.common import (
     dataset_names,
     dataset_sha256,
     iter_dataset_images,
+    label_quality,
     load_data_yaml,
     remap_label_text,
     verify_dataset,
+    worst_label_quality,
     write_manifest,
 )
 from tracking.datasets.splits import check_splits, load_quarantine, quarantine_record
@@ -47,6 +49,12 @@ TRAIN_LIST = "train.txt"
 class MergeSource:
     path: Path
     role: Literal["public", "own"]
+
+
+def _merged_label_quality(loaded) -> dict:
+    """Each source's label quality (public sources are human-annotated) and the worst."""
+    qualities = {str(path): label_quality(manifest) for _, path, _, manifest in loaded}
+    return {"inputs": qualities, "overall": worst_label_quality(qualities.values())}
 
 
 def _kept_splits(role: str, public_val: str) -> tuple[str, ...]:
@@ -176,6 +184,7 @@ def merge(
         "train_list_entries": len(train_lines),
         "boxes": {split: dict(sorted(c.items())) for split, c in boxes.items()},
         "effective_train_boxes": dict(sorted(effective_train.items())),
+        "label_quality": _merged_label_quality(loaded),
         "dataset_sha256": dataset_sha256(destination),
     }
     write_manifest(destination, manifest)

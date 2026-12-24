@@ -169,6 +169,39 @@ def warn_missing_provenance(source_version: str | None, license: str | None) -> 
     return missing
 
 
+# Label provenance, best first. A dataset's quality is the worst quality of its inputs.
+#   corrected     own footage, boxes checked by a human (labeling import-cvat)
+#   public        a public dataset's human annotations (E-BARD and similar)
+#   pseudo-label  own footage labeled by the teacher ensemble (labeling teacher), uncorrected
+#   prelabel      own footage labeled by the deployed detector (labeling sample), uncorrected
+#   unknown       provenance not recorded (own-footage datasets built before this field)
+# Only human labels can justify promoting weights: see registry.promote.
+LABEL_QUALITIES = ("corrected", "public", "pseudo-label", "prelabel", "unknown")
+PROMOTABLE_LABEL_QUALITIES = frozenset({"corrected", "public"})
+
+
+def worst_label_quality(qualities) -> str:
+    qualities = list(qualities)
+    unknown = sorted(set(qualities) - set(LABEL_QUALITIES))
+    if unknown:
+        raise ValueError(f"Unknown label qualities {unknown}; expected {LABEL_QUALITIES}")
+    if not qualities:
+        return "unknown"
+    return max(qualities, key=LABEL_QUALITIES.index)
+
+
+def label_quality(manifest: dict) -> str:
+    """The overall label quality a dataset manifest vouches for (see LABEL_QUALITIES)."""
+    recorded = manifest.get("label_quality")
+    if isinstance(recorded, dict):
+        recorded = recorded.get("overall")
+    if isinstance(recorded, str):
+        return worst_label_quality([recorded])
+    if manifest.get("kind") in ("own-footage", "own-games", "merged"):
+        return "unknown"  # own frames whose correction was never recorded
+    return "public"
+
+
 def read_manifest(directory: Path) -> dict:
     path = Path(directory) / MANIFEST_NAME
     if not path.is_file():

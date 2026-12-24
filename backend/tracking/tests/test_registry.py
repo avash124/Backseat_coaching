@@ -30,9 +30,80 @@ def workspace(tmp_path):
     path = tmp_path / "weights_registry.json"
     registry.save_registry(registry.Registry(models=(
         record("old", file_sha256(old), status="promoted"),
-        record("new", file_sha256(new)),
+        record("new", file_sha256(new), label_quality="corrected"),
     )), path)
     return tmp_path, path, report
+
+
+def _add_candidate(base, path, name, **overrides):
+    weights = base / "tracking" / "weights" / f"{name}.pt"
+    weights.write_bytes(name.encode())
+    registry.add_candidate(record(name, file_sha256(weights), **overrides), path=path)
+
+
+@pytest.mark.parametrize("quality", [None, "pseudo-label", "prelabel", "unknown"])
+def test_promote_refuses_weights_trained_on_uncorrected_labels(workspace, quality):
+    base, path, report = workspace
+    _add_candidate(base, path, "pseudo", label_quality=quality)
+    before = path.read_bytes()
+    with pytest.raises(registry.LabelQualityError, match="human-corrected"):
+        registry.promote("pseudo", eval_report=report, promoted_by="me", path=path, base=base)
+    assert path.read_bytes() == before
+
+
+def test_promote_reads_label_quality_from_the_dataset_manifest(workspace):
+    base, path, report = workspace
+    manifest = base / "dataset_manifest.json"
+    manifest.write_text(json.dumps({"kind": "own-games", "label_quality": {
+        "groups": {"g002-a": "pseudo-label"}, "overall": "pseudo-label"}}), encoding="utf-8")
+    # The registry field claims corrected, the manifest disagrees: refused.
+    _add_candidate(base, path, "liar", label_quality="corrected",
+                   dataset_manifest="dataset_manifest.json")
+    with pytest.raises(registry.LabelQualityError, match="dataset manifest says"):
+        registry.promote("liar", eval_report=report, promoted_by="me", path=path, base=base)
+    # An own-footage manifest from before label_quality was recorded proves nothing.
+    manifest.write_text(json.dumps({"kind": "own-footage"}), encoding="utf-8")
+    _add_candidate(base, path, "legacy", dataset_manifest="dataset_manifest.json")
+    with pytest.raises(registry.LabelQualityError, match="unknown"):
+        registry.promote("legacy", eval_report=report, promoted_by="me", path=path, base=base)
+    manifest.write_text(json.dumps({"kind": "own-games", "label_quality": {
+        "groups": {"g002-a": "corrected"}, "overall": "corrected"}}), encoding="utf-8")
+    updated = registry.promote("legacy", eval_report=report, promoted_by="me", path=path,
+                               base=base)
+    assert updated.get("legacy").status == "promoted"
+
+
+def test_record_from_local_run_copies_weights_and_label_quality(tmp_path):
+    from tracking import training
+
+    run = tmp_path / "runs" / "ft"
+    (run / "weights").mkdir(parents=True)
+    best = run / "weights" / "best.pt"
+    best.write_bytes(b"best")
+    (run / "weights" / "last.pt").write_bytes(b"last")
+    (run / "dataset_manifest.json").write_text(json.dumps({
+        "kind": "own-games", "label_quality": {"overall": "pseudo-label"}}), encoding="utf-8")
+    (run / training.RESOLVED_CONFIG_NAME).write_text(json.dumps({
+        "started_at": "2026-11-13T00:00:00+00:00", "start_weights": {"model": "players-v1.pt"},
+        "versions": {"ultralytics": "8.4.155", "gpu": "RTX 4060"}}), encoding="utf-8")
+    result = training.RunResult(
+        run_id="ft", phase="finetune", run_dir=run, best_weights=best,
+        last_weights=run / "weights" / "last.pt", best_sha256=file_sha256(best),
+        last_sha256=file_sha256(run / "weights" / "last.pt"), classes=["player", "referee"],
+        imgsz=1280, dataset_sha256="c" * 64, epochs_completed=3, metrics={},
+        per_class_map50_95={}, metrics_source="test", resolved_config_path=run / "r.json")
+    (run / training.RESULT_NAME).write_text(result.model_dump_json(), encoding="utf-8")
+    added = registry.record_from_run(run, name="ft-pseudo", base=tmp_path)
+    assert added.path == "tracking/weights/ft-pseudo/best.pt"
+    assert (tmp_path / added.path).read_bytes() == b"best"
+    assert added.label_quality == "pseudo-label" and added.status == "candidate"
+    assert added.dataset_manifest == "tracking/weights/ft-pseudo/dataset_manifest.json"
+    # Relative: the registry is committed, so it must not publish local folder names.
+    assert added.training_run_id == "local:runs/ft"
+    with pytest.raises(registry.LabelQualityError):
+        registry.check_label_quality(added, base=tmp_path)
+    with pytest.raises(FileExistsError):
+        registry.record_from_run(run, name="ft-pseudo", base=tmp_path)
 
 
 def test_seeded_registry_is_valid_and_promotes_players_v1():

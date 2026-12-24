@@ -7,5 +7,6 @@ __pycache__/
 uv.lock
 .env.example
 .modal.toml
+/weights/
 tracking/weights/
 tracking/runs/

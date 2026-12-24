@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "abort-abandoned-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "videos/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}

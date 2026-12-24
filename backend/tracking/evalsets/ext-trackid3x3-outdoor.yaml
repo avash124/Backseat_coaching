@@ -1,0 +1,45 @@
+# EXTERNAL tracking eval set (kind: tracking), read by tracking/external_gt.py.
+# Third-party human labels (labels_status: external), NOT our own corrected labels.
+# Scores are other-domain diagnostics; regenerate with
+#   python -m tracking.external_gt prepare-trackid3x3 --subset outdoor --transcode-height 1080
+# The groups must be listed in quarantine.yaml (pending; see TRACKER_EVAL.md).
+name: ext-trackid3x3-outdoor
+kind: tracking
+labels_status: external
+labels_source: TrackID3x3 ground_truth/*/MOT (human annotation; repo commit pinned in sources.yaml); converted
+  by tracking.external_gt
+source: trackid3x3
+description: 'TrackID3x3 Outdoor: long fixed-camera 3x3 games (about 6-7 min each) by male university
+  players; the downloaded subset only.'
+domain: fixed iPhone 13 on a tripod, outdoor court, 4K HLG HDR transcoded to 1080p H.264; 6 players labeled;
+  no referees
+groups:
+- ext-trackid3x3-outdoor-0104
+- ext-trackid3x3-outdoor-0107
+- ext-trackid3x3-outdoor-0110
+- ext-trackid3x3-outdoor-0113
+sequences:
+- name: img-0104
+  group: ext-trackid3x3-outdoor-0104
+  video: ../datasets/external/trackid3x3/data/videos-1080p/outdoor/IMG_0104.mp4
+  video_sha256: bf3dacf741fdc08bcc6ba99f7cdc51e0f52a8f0d2630b3ac4e68d92b68bc30c7
+  gt: ../datasets/external/trackid3x3/mot/outdoor/IMG_0104/gt/gt.txt
+  gt_sha256: c19f4a3b30326db552ddc5d0b604c59e92b7cfe1d793379c9829957352af263e
+- name: img-0107
+  group: ext-trackid3x3-outdoor-0107
+  video: ../datasets/external/trackid3x3/data/videos-1080p/outdoor/IMG_0107.mp4
+  video_sha256: 30703b831f4c3f89e63f2cd9227d9bad8ce510d8096817e925dfcd6cfb4974e2
+  gt: ../datasets/external/trackid3x3/mot/outdoor/IMG_0107/gt/gt.txt
+  gt_sha256: 0f08c8150616866669bbf44b84f3203873b971b3c14e00a15a89fdc76e64bdb9
+- name: img-0110
+  group: ext-trackid3x3-outdoor-0110
+  video: ../datasets/external/trackid3x3/data/videos-1080p/outdoor/IMG_0110.mp4
+  video_sha256: ca67a2596260b125a4c5d7106e98e736bfee5d2058a700c94d0cec4f376004d8
+  gt: ../datasets/external/trackid3x3/mot/outdoor/IMG_0110/gt/gt.txt
+  gt_sha256: d059f456fee02711e0ac4afa222322c328606f3f819913a0cf731e9b7afafc9a
+- name: img-0113
+  group: ext-trackid3x3-outdoor-0113
+  video: ../datasets/external/trackid3x3/data/videos-1080p/outdoor/IMG_0113.mp4
+  video_sha256: 577aa52a4178bc52edf23ac24c3a0df70d0e82ff0fc767af227ff727b9337dee
+  gt: ../datasets/external/trackid3x3/mot/outdoor/IMG_0113/gt/gt.txt
+  gt_sha256: e39f6c119ed05a3a16304457a377254f2070e88ad56e44fbbce79cc9ba0f00be
