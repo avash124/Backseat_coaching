@@ -1,7 +1,6 @@
-# One image for the API and the Celery worker: same code, different command.
+# The API image. Tracking runs on Modal, so there is no worker process.
 #   API (default):  uvicorn on $PORT, or 8000 when PORT is unset
-#   Worker:         celery -A app.worker.celery_app.celery_app worker --loglevel=info
-#   Migrations:     alembic upgrade head
+#   Migrations:     alembic upgrade head (Railway's pre-deploy command, see .railway/railway.ts)
 # Build from backend/:  docker build -t nextup-backend .
 FROM python:3.13.15-slim-trixie
 
@@ -12,7 +11,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Base [project] dependencies only: no dev, cv, eval or remote groups.
+# Base [project] dependencies only (they include the Modal client and sentry-sdk):
+# no dev, cv or eval groups, so no PyTorch or OpenCV.
 COPY pyproject.toml ./
 RUN uv pip install --system --no-cache -r pyproject.toml
 

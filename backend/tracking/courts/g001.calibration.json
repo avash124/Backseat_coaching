@@ -1,0 +1,37 @@
+{
+  "schema_version": "court-calibration-1",
+  "video": "Basketball Game(1)_cut.mp4",
+  "video_sha256": "9b742f2a5c6ee1e3cd4edd99e31667e47e854b746d31ec52bd9d38a2218da780",
+  "image_size": [1920, 1080],
+  "court": {"level": "hs", "length_ft": 85.75, "width_ft": null},
+  "camera_model": "panorama",
+  "distortion": "none",
+  "line_style": "dark",
+  "exclude_lines": [],
+  "ignore_regions": [],
+  "source": "agent-draft — verify with the click tool",
+  "notes": "Auto-tracking camera that crops a virtual view out of a fixed, stitched panorama, so panning only shifts the crop: right half at 0-28 s, left half around 35 s and 60 s. Basketball lines are black on a multi-court floor that also carries white, yellow, red and blue lines. Landmark pixels were read off a 2x grid crop by the court agent, then snapped to painted lines automatically. length_ft was fitted to the painted lines, not measured: 85.5 to 86 ft fit best, and the standard 84 ft does not fit.",
+  "keyframes": [
+    {
+      "frame_index": 300,
+      "timestamp_s": 10.0,
+      "landmarks": {
+        "halfcourt_far": [459, 218],
+        "halfcourt_near": [471, 962],
+        "center_circle_far": [460, 338],
+        "center_circle_near": [461, 466],
+        "right_elbow_far": [932, 364],
+        "right_elbow_near": [1040, 481]
+      },
+      "lines": [
+        {"line": "center_circle", "points": [[311, 412], [325, 385], [350, 365], [400, 345], [520, 342], [570, 365], [600, 388], [610, 410], [600, 432], [570, 450], [520, 462], [400, 462], [350, 452], [320, 435]]},
+        {"line": "halfcourt", "points": [[459, 230], [460, 290], [461, 470], [470, 860], [470, 940]]},
+        {"line": "sideline_near", "points": [[50, 912], [150, 935], [250, 948], [350, 955], [450, 958], [550, 957], [650, 952], [750, 940], [850, 921], [950, 897], [1050, 872], [1150, 843]]},
+        {"line": "sideline_far", "points": [[300, 219], [400, 218], [560, 219], [640, 221]]},
+        {"line": "right_ft_line", "points": [[932, 364], [987, 423], [1039, 480]]},
+        {"line": "right_ft_circle", "points": [[930, 365], [880, 375], [862, 395], [860, 420], [870, 440], [900, 460], [950, 474], [1000, 480]]},
+        {"line": "right_three_arc", "points": [[848, 305], [841, 330], [840, 360], [847, 390], [862, 418], [885, 442], [915, 465]]}
+      ]
+    }
+  ]
+}

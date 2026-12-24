@@ -1,0 +1,9 @@
+{
+  "name": "next-up-railway-config",
+  "private": true,
+  "type": "module",
+  "description": "Railway Infrastructure as Code for the API (railway.ts). Install with: npm install --prefix .railway",
+  "devDependencies": {
+    "railway": "3.17.0"
+  }
+}

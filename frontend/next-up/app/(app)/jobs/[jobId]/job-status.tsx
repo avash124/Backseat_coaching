@@ -62,7 +62,7 @@ export function JobStatus({ jobId }: { jobId: string }) {
 
   const message =
     status === "processing"
-      ? "Finding the plays in your game. This page will update on its own."
+      ? "Tracking the players in your game. This page will update on its own."
       : status === "done"
         ? "All done. Opening your results…"
         : "Your game is in line to be analyzed. This page will update on its own.";

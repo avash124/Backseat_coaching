@@ -31,7 +31,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from tracking.datasets.common import file_sha256
+from tracking.datasets.common import (
+    MANIFEST_NAME,
+    PROMOTABLE_LABEL_QUALITIES,
+    file_sha256,
+    label_quality,
+)
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = Path(__file__).resolve().parent / "weights_registry.json"
@@ -41,6 +46,10 @@ Status = Literal["candidate", "promoted", "retired"]
 
 class WeightsIntegrityError(ValueError):
     """A weights file is missing or does not match its recorded sha256."""
+
+
+class LabelQualityError(ValueError):
+    """Weights trained on uncorrected (or unproven) labels cannot be promoted."""
 
 
 class WeightsRecord(BaseModel):
@@ -61,6 +70,9 @@ class WeightsRecord(BaseModel):
     weights_manifest: str | None = None
     eval_report: str | None = None
     ultralytics_version: str | None = None
+    # Worst label quality behind the weights (datasets.common.LABEL_QUALITIES). promote()
+    # refuses anything but human labels, re-reading the dataset manifest when it can.
+    label_quality: str | None = None
     created_at: str | None = None
     promoted_at: str | None = None
     promoted_by: str | None = None
@@ -174,8 +186,79 @@ def record_from_manifest(manifest: dict, *, weights_path: Path | None = None,
         training_run_id=manifest.get("run_id"),
         weights_manifest=_relative(manifest_path, base) if manifest_path else None,
         ultralytics_version=(manifest.get("versions") or {}).get("ultralytics"),
+        label_quality=manifest["dataset"].get("label_quality"),
         created_at=manifest.get("created_at"),
     )
+
+
+def record_from_run(run_dir: Path, *, name: str, role: str = "player-detector",
+                    base: Path = BACKEND_ROOT, weights_root: Path | None = None) -> WeightsRecord:
+    """A candidate record from a LOCAL tracking.training run (no Modal, no volume).
+
+    Copies best.pt, run_result.json, resolved_config.json and the dataset manifest into
+    `tracking/weights/<name>/` so the record survives cleaning tracking/runs/ (scratch).
+    """
+    import shutil
+
+    from tracking.training import RESOLVED_CONFIG_NAME, RESULT_NAME, load_run_result
+
+    run_dir = Path(run_dir).resolve()
+    result = load_run_result(run_dir)
+    resolved = json.loads((run_dir / RESOLVED_CONFIG_NAME).read_text(encoding="utf-8"))
+    target = Path(weights_root or Path(base) / "tracking" / "weights") / name
+    if target.exists():
+        raise FileExistsError(f"{target} exists; choose another name")
+    if file_sha256(result.best_weights) != result.best_sha256:
+        raise WeightsIntegrityError(f"{result.best_weights} changed after the run finished")
+    target.mkdir(parents=True)
+    best = target / "best.pt"
+    shutil.copy2(result.best_weights, best)
+    for filename in (RESULT_NAME, RESOLVED_CONFIG_NAME, MANIFEST_NAME):
+        shutil.copy2(run_dir / filename, target / filename)
+    dataset_manifest = json.loads((target / MANIFEST_NAME).read_text(encoding="utf-8"))
+    start = resolved.get("start_weights") or {}
+    return WeightsRecord(
+        name=name,
+        role=role,
+        status="candidate",
+        sha256=result.best_sha256,
+        path=_relative(best, base),
+        imgsz=result.imgsz,
+        classes=tuple(result.classes),
+        base_model=start.get("model"),
+        dataset_sha256=result.dataset_sha256,
+        dataset_manifest=_relative(target / MANIFEST_NAME, base),
+        training_run_id=f"local:{_relative(run_dir, base)}",
+        ultralytics_version=(resolved.get("versions") or {}).get("ultralytics"),
+        label_quality=label_quality(dataset_manifest),
+        created_at=resolved.get("started_at"),
+        notes=f"Local GPU run ({(resolved.get('versions') or {}).get('gpu')}).",
+    )
+
+
+def check_label_quality(record: WeightsRecord, base: Path = BACKEND_ROOT) -> str:
+    """Raise LabelQualityError unless the weights were trained on human labels only.
+
+    The dataset manifest is the source of truth when the record points at one; the
+    record's own field is the fallback (e.g. Modal runs whose manifest is on a volume).
+    """
+    quality = record.label_quality
+    if record.dataset_manifest:
+        path = Path(record.dataset_manifest)
+        path = path if path.is_absolute() else Path(base) / path
+        if path.is_file():
+            recorded = label_quality(json.loads(path.read_text(encoding="utf-8")))
+            if quality is not None and quality != recorded:
+                raise LabelQualityError(f"{record.name}: registry says label_quality "
+                                        f"{quality!r}, its dataset manifest says {recorded!r}")
+            quality = recorded
+    if quality not in PROMOTABLE_LABEL_QUALITIES:
+        raise LabelQualityError(
+            f"{record.name} was trained on {quality or 'unrecorded'} labels; only weights "
+            f"trained on human-corrected labels ({sorted(PROMOTABLE_LABEL_QUALITIES)}) can be "
+            f"promoted. Correct the labels, rebuild the dataset and retrain."
+        )
+    return quality
 
 
 def add_candidate(record: WeightsRecord, *, path: Path = REGISTRY_PATH) -> Registry:
@@ -202,6 +285,7 @@ def promote(name: str, *, eval_report: Path, promoted_by: str, path: Path = REGI
     report = report if report.is_absolute() else Path(base) / report
     if not report.is_file():
         raise FileNotFoundError(f"Eval report {report} not found; promotion needs one (M4)")
+    check_label_quality(record, base)
     verify_record(record, base)
     now = now or datetime.now(UTC).isoformat(timespec="seconds")
     updates = [record.model_copy(update={
@@ -229,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--path", type=Path, required=True, help="downloaded best.pt")
     add.add_argument("--name", default=None)
     add.add_argument("--role", default="player-detector")
+    local = commands.add_parser("add-local-run", help="register a local tracking.training run")
+    local.add_argument("--run-dir", type=Path, required=True)
+    local.add_argument("--name", required=True)
+    local.add_argument("--role", default="player-detector")
+    local.add_argument("--notes", default=None)
     promote_cmd = commands.add_parser("promote")
     promote_cmd.add_argument("name")
     promote_cmd.add_argument("--eval-report", type=Path, required=True)
@@ -258,6 +347,15 @@ def main(argv: list[str] | None = None) -> int:
                                       role=args.role)
         add_candidate(record, path=args.registry)
         print(f"Registered candidate {record.name} ({record.sha256[:12]})")
+    elif args.command == "add-local-run":
+        record = record_from_run(args.run_dir, name=args.name, role=args.role)
+        if args.notes:
+            record = record.model_copy(update={"notes": f"{record.notes} {args.notes}"})
+        add_candidate(record, path=args.registry)
+        promotable = record.label_quality in PROMOTABLE_LABEL_QUALITIES
+        print(f"Registered candidate {record.name} ({record.sha256[:12]}) -> {record.path}; "
+              f"label_quality={record.label_quality} "
+              f"({'promotable after eval' if promotable else 'NEVER promotable'})")
     elif args.command == "promote":
         if args.confirm != args.name:
             print("--confirm must repeat the model name exactly", file=sys.stderr)

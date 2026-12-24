@@ -58,6 +58,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -793,6 +794,431 @@ def sample(
     batch["packages"] = write_annotation_packages(out)
     _write_json(out / "batch.json", batch)
     return batch
+
+
+# --------------------------------------------------------------------------- teacher
+
+# Batch-2 label set: the ball is labeled in the same correction pass (one tiny box per frame
+# is cheap; own-footage ball labels are the scarcest data we have). Hoop is left out: no
+# model pre-labels it, so it would be drawn from scratch on every frame.
+TEACHER_CLASSES = ("player", "referee", "basketball")
+COCO_PERSON, COCO_SPORTS_BALL = 0, 32
+EXPECTED_ON_COURT = 12  # 10 players + 2-3 officials
+REVIEW_WEIGHTS = {
+    "role_ambiguous": 2.0, "teacher_only": 1.5, "v1_only": 1.5, "referee": 1.0,
+    "low_score": 1.0, "small": 0.5, "boundary": 0.5, "ball_candidate_only": 1.0,
+    "ball_low": 0.5, "count": 0.5,
+}
+
+
+@dataclass(frozen=True)
+class TeacherSettings:
+    """How stock COCO weights and players-v1 are combined into batch-2 pseudo-labels.
+
+    Person boxes come from the large stock model over several passes (scale + flip TTA),
+    fused WBF-style: a box seen in fewer passes scores lower. COCO `person` also fires on
+    every spectator, coach and bench player, so a fused box is only kept with on-court
+    evidence: players-v1 (trained on game footage) also sees it at >= support_conf, or it is
+    very confident and its feet are inside the court polygon (fixed cameras only). Roles come
+    from players-v1's player vs referee confidence on the matching box.
+    """
+
+    person_weights: Path = TRACKING_DIR / "weights" / "stock" / "yolo26x.pt"
+    role_weights: Path = DEFAULT_WEIGHTS
+    passes: tuple[tuple[int, bool], ...] = ((1280, False), (1920, False), (1920, True))
+    role_imgsz: int = 1280
+    device: str = "0"
+    floor_conf: float = 0.05
+    fuse_iou: float = 0.55
+    support_iou: float = 0.5
+    support_conf: float = 0.03
+    keep_supported: float = 0.25
+    keep_unsupported: float = 0.5
+    v1_only_conf: float = 0.4
+    referee_min: float = 0.1
+    ambiguous_gap: float = 0.25
+    low_score: float = 0.5
+    small_height_1080p: float = 100.0
+    court_margin: float = 0.03  # of image height, beyond the polygon (inbounders, jitter)
+    ball_keep: float = 0.25
+    ball_second: float = 0.5
+    ball_review: float = 0.1
+
+
+def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Pairwise IoU of (N, 4) and (M, 4) xyxy boxes."""
+    a, b = np.asarray(a, dtype=float).reshape(-1, 4), np.asarray(b, dtype=float).reshape(-1, 4)
+    x1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    y1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    x2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    y2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    area_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / np.maximum(area_a[:, None] + area_b[None, :] - inter, 1e-9)
+
+
+def fuse_passes(per_pass: Sequence[np.ndarray], iou_threshold: float = 0.55) -> np.ndarray:
+    """Weighted-box fusion across TTA passes of ONE class.
+
+    ``per_pass[k]`` is (N, 5) ``[x1, y1, x2, y2, conf]``. Boxes are clustered greedily by
+    confidence; a cluster takes at most one box per pass. Returns (M, 7)
+    ``[x1, y1, x2, y2, score, agreement, max_conf]`` sorted by score, where score = sum of
+    member confidences / number of passes (a box found in one pass of three scores a third)
+    and agreement = fraction of passes that found it.
+    """
+    passes = len(per_pass)
+    rows = [(float(c), k, b[:4]) for k, boxes in enumerate(per_pass)
+            for b in np.asarray(boxes, dtype=float).reshape(-1, 5) for c in [b[4]]]
+    rows.sort(key=lambda row: -row[0])
+    clusters: list[dict] = []
+    for conf, k, box in rows:
+        best, best_iou = None, iou_threshold
+        for cluster in clusters:
+            if k in cluster["passes"]:
+                continue
+            overlap = float(box_iou(box, cluster["box"])[0, 0])
+            if overlap >= best_iou:
+                best, best_iou = cluster, overlap
+        if best is None:
+            clusters.append({"boxes": [box], "confs": [conf], "passes": {k}, "box": box})
+        else:
+            best["boxes"].append(box)
+            best["confs"].append(conf)
+            best["passes"].add(k)
+            weights = np.asarray(best["confs"])
+            best["box"] = (np.asarray(best["boxes"]) * weights[:, None]).sum(0) / weights.sum()
+    fused = [
+        [*c["box"], sum(c["confs"]) / passes, len(c["passes"]) / passes, max(c["confs"])]
+        for c in clusters
+    ]
+    fused = np.asarray(fused, dtype=float).reshape(-1, 7)
+    return fused[np.argsort(-fused[:, 4], kind="stable")]
+
+
+def role_evidence(person: np.ndarray, v1: np.ndarray, iou_threshold: float = 0.5) -> np.ndarray:
+    """Per person box: (N, 3) ``[p_player, p_referee, best_iou]`` from players-v1 boxes.
+
+    ``v1`` is (M, 6) ``[x1, y1, x2, y2, conf, canonical_class]``. players-v1 often puts a
+    player AND a referee box on the same person, so each class keeps its best matching conf.
+    """
+    person = np.asarray(person, dtype=float).reshape(-1, 4)
+    v1 = np.asarray(v1, dtype=float).reshape(-1, 6)
+    out = np.zeros((len(person), 3))
+    if not len(person) or not len(v1):
+        return out
+    overlap = box_iou(person, v1[:, :4])
+    for i in range(len(person)):
+        hits = overlap[i] >= iou_threshold
+        out[i, 2] = overlap[i].max()
+        for column, class_id in ((0, 0), (1, 1)):
+            mask = hits & (v1[:, 5] == class_id)
+            out[i, column] = v1[mask, 4].max() if mask.any() else 0.0
+    return out
+
+
+def teacher_frame(
+    person_fused: np.ndarray,
+    ball_fused: np.ndarray,
+    v1: np.ndarray,
+    width: int,
+    height: int,
+    settings: TeacherSettings,
+    on_court=None,
+) -> dict:
+    """Combine one frame's fused teacher boxes and players-v1 boxes into pseudo-labels.
+
+    ``on_court(boxes_xyxy) -> (strict_mask, margin_mask)`` or None when the camera has no
+    fixed court polygon. Returns kept boxes (class, xyxy, score, flags), dropped candidates
+    and the frame's review score.
+    """
+    s = settings
+    v1 = np.asarray(v1, dtype=float).reshape(-1, 6)
+    evidence = role_evidence(person_fused[:, :4], v1, s.support_iou)
+    support = np.maximum(evidence[:, 0], evidence[:, 1])
+    if on_court is not None and len(person_fused):
+        strict, loose = on_court(person_fused[:, :4])
+    else:
+        strict = loose = np.full(len(person_fused), on_court is None)
+    kept, dropped = [], Counter()
+    scale_1080 = 1080.0 / height
+    for i, row in enumerate(person_fused):
+        score = row[4]
+        supported = support[i] >= s.support_conf
+        if on_court is not None and not loose[i]:
+            dropped["off_court"] += 1
+            continue
+        if supported and score >= s.keep_supported:
+            flags = []
+        elif not supported and score >= s.keep_unsupported and on_court is not None:
+            flags = ["teacher_only"]
+        else:
+            dropped["unsupported" if not supported else "low_score"] += 1
+            continue
+        p_player, p_ref = evidence[i, 0], evidence[i, 1]
+        referee = p_ref >= s.referee_min and p_ref > p_player
+        if min(p_player, p_ref) >= s.referee_min and abs(p_player - p_ref) < s.ambiguous_gap:
+            flags.append("role_ambiguous")
+        if referee:
+            flags.append("referee")
+        if score < s.low_score:
+            flags.append("low_score")
+        if (row[3] - row[1]) * scale_1080 < s.small_height_1080p:
+            flags.append("small")
+        if on_court is not None and not strict[i]:
+            flags.append("boundary")
+        kept.append({"cls": 1 if referee else 0, "xyxy": row[:4].tolist(),
+                     "score": round(float(score), 3), "agreement": round(float(row[5]), 2),
+                     "p_player": round(float(p_player), 3), "p_referee": round(float(p_ref), 3),
+                     "flags": flags})
+    # players-v1 boxes the teacher missed entirely (any IoU < 0.5 with every fused box).
+    if len(v1):
+        overlap = (box_iou(v1[:, :4], person_fused[:, :4]).max(1) if len(person_fused)
+                   else np.zeros(len(v1)))
+        candidates = v1[(overlap < s.support_iou) & (v1[:, 4] >= s.v1_only_conf)]
+        candidates = candidates[np.argsort(-candidates[:, 4])]
+        taken = np.asarray([k["xyxy"] for k in kept]).reshape(-1, 4)
+        for row in candidates:
+            if len(taken) and box_iou(row[:4], taken).max() >= s.support_iou:
+                continue  # a player + referee duplicate pair: keep one
+            flags = ["v1_only"]
+            if on_court is not None:
+                strict_one, loose_one = on_court(row[None, :4])
+                if not loose_one[0]:
+                    dropped["off_court"] += 1
+                    continue
+                if not strict_one[0]:
+                    flags.append("boundary")
+            if int(row[5]) == 1:
+                flags.append("referee")
+            if (row[3] - row[1]) * scale_1080 < s.small_height_1080p:
+                flags.append("small")
+            kept.append({"cls": int(row[5]), "xyxy": row[:4].tolist(),
+                         "score": round(float(row[4]), 3), "agreement": 0.0,
+                         "p_player": round(float(row[4]) if row[5] == 0 else 0.0, 3),
+                         "p_referee": round(float(row[4]) if row[5] == 1 else 0.0, 3),
+                         "flags": flags})
+            taken = np.vstack([taken, row[:4]])
+    ball_kept, ball_candidates = [], []
+    for j, row in enumerate(np.asarray(ball_fused, dtype=float).reshape(-1, 7)):
+        if (j == 0 and row[4] >= s.ball_keep) or (j == 1 and row[4] >= s.ball_second):
+            flags = ["ball_low"] if row[4] < s.low_score else []
+            ball_kept.append({"cls": 2, "xyxy": row[:4].tolist(),
+                              "score": round(float(row[4]), 3),
+                              "agreement": round(float(row[5]), 2), "flags": flags})
+        elif row[4] >= s.ball_review:
+            ball_candidates.append({"xyxy": row[:4].tolist(), "score": round(float(row[4]), 3)})
+    persons = len(kept)
+    flags = Counter(flag for box in kept + ball_kept for flag in box["flags"])
+    if not ball_kept and ball_candidates:
+        flags["ball_candidate_only"] += 1
+    count_off = max(0, abs(persons - EXPECTED_ON_COURT) - 2)
+    if count_off:
+        flags["count"] += count_off
+    score = sum(REVIEW_WEIGHTS[name] * n for name, n in flags.items())
+    return {"boxes": kept + ball_kept, "ball_candidates": ball_candidates,
+            "dropped": dict(dropped), "review_flags": dict(flags),
+            "review_score": round(score, 2), "persons": persons}
+
+
+class TeacherModels:
+    """The stock COCO model (TTA passes) + players-v1 (roles), loaded once."""
+
+    def __init__(self, settings: TeacherSettings):
+        from ultralytics import YOLO
+
+        self.settings = settings
+        self.person = YOLO(str(settings.person_weights))
+        self.roles = Detector(settings.role_weights, settings.role_imgsz, settings.floor_conf / 5,
+                              settings.device, max_det=300)
+        self.half = settings.device != "cpu"
+
+    def __call__(self, image: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        s = self.settings
+        persons, balls = [], []
+        width = image.shape[1]
+        for imgsz, flip in s.passes:
+            source = image[:, ::-1].copy() if flip else image
+            boxes = self.person.predict(
+                source, imgsz=imgsz, conf=s.floor_conf, classes=[COCO_PERSON, COCO_SPORTS_BALL],
+                device=s.device, half=self.half, max_det=300, verbose=False,
+            )[0].boxes
+            xyxy = boxes.xyxy.cpu().numpy().astype(float)
+            if flip:
+                xyxy[:, [0, 2]] = width - xyxy[:, [2, 0]]
+            conf = boxes.conf.cpu().numpy()
+            cls = boxes.cls.cpu().numpy().astype(int)
+            rows = np.column_stack((xyxy, conf)).reshape(-1, 5)
+            persons.append(rows[cls == COCO_PERSON])
+            balls.append(rows[cls == COCO_SPORTS_BALL])
+        v1 = self.roles([image])[0]
+        v1 = v1[np.isin(v1[:, 5], (0, 1))]
+        return fuse_passes(persons, s.fuse_iou), fuse_passes(balls, s.fuse_iou), v1
+
+
+def court_gate(court_path: Path, width: int, height: int, margin: float):
+    """``boxes -> (strict, loose)`` foot-point masks for a fixed-camera court polygon."""
+    from tracking.court import CourtConfig, CourtFilter
+
+    config = CourtConfig.from_file(court_path)
+    strict = CourtFilter(config, width, height)
+    loose = CourtFilter(config.model_copy(update={"margin": margin}), width, height)
+    return lambda boxes: (strict.contains(boxes), loose.contains(boxes))
+
+
+def compare_labels(before: np.ndarray, after: np.ndarray, iou_threshold: float = 0.5) -> Counter:
+    """Person-box differences between two label sets of (N, 5) ``[cls, x1, y1, x2, y2]``."""
+    before = before[np.isin(before[:, 0], (0, 1))]
+    after = after[np.isin(after[:, 0], (0, 1))]
+    diff = Counter(before=len(before), after=len(after))
+    if not len(before) or not len(after):
+        diff["added"], diff["removed"] = len(after), len(before)
+        return diff
+    overlap = box_iou(after[:, 1:], before[:, 1:])
+    matched_before = set()
+    for i in np.argsort(-overlap.max(1)):
+        j = int(overlap[i].argmax())
+        if overlap[i, j] >= iou_threshold and j not in matched_before:
+            matched_before.add(j)
+            diff["kept"] += 1
+            if after[i, 0] != before[j, 0]:
+                diff["role_changed"] += 1
+                diff["to_referee" if after[i, 0] == 1 else "to_player"] += 1
+        else:
+            diff["added"] += 1
+    diff["removed"] = len(before) - len(matched_before)
+    return diff
+
+
+def teacher(
+    batch: Path,
+    out: Path,
+    settings: TeacherSettings | None = None,
+    court: Path | None = None,
+    models: TeacherModels | None = None,
+) -> dict:
+    """Re-label an existing batch's frames (same images, same split) with the teacher.
+
+    Writes ``out/`` as a batch-2 labeling batch: images (copied), labels, prelabels.jsonl
+    (every box with its score, role evidence and review flags), review.csv (frames by review
+    priority), batch.json (status pseudo-label) and the CVAT/Roboflow packages.
+    """
+    import shutil
+
+    import cv2
+
+    settings = settings or TeacherSettings()
+    batch, out = Path(batch).resolve(), Path(out).resolve()
+    if out == batch:
+        raise ValueError("Write the teacher batch to a new folder; never overwrite a batch")
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    source = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
+    group_id = check_group_id(source["group_id"])
+    width, height = int(source["video"]["width"]), int(source["video"]["height"])
+    gate = court_gate(court, width, height, settings.court_margin) if court else None
+    models = models or TeacherModels(settings)
+    (out / "images").mkdir(parents=True, exist_ok=True)
+    (out / "labels").mkdir(exist_ok=True)
+    review_rows, totals, diffs, dropped = [], Counter(), Counter(), Counter()
+    with (out / "prelabels.jsonl").open("w", encoding="utf-8") as handle:
+        for frame in source["frames"]:
+            image_path = batch / "images" / frame["image"]
+            stem = Path(frame["image"]).stem
+            if parse_frame_stem(stem)[0] != group_id:
+                raise ValueError(f"{image_path} is not in group {group_id}")
+            image = cv2.imread(str(image_path))
+            if image is None or image.shape[:2] != (height, width):
+                raise ValueError(f"{image_path} is unreadable or not {width}x{height}")
+            person, ball, v1 = models(image)
+            result = teacher_frame(person, ball, v1, width, height, settings, gate)
+            shutil.copy2(image_path, out / "images" / frame["image"])
+            rows = np.asarray([[b["cls"], *b["xyxy"]] for b in result["boxes"]],
+                              dtype=float).reshape(-1, 5)
+            write_yolo_labels(out / "labels" / f"{stem}.txt", rows, width, height)
+            old_label = batch / "labels" / f"{stem}.txt"
+            if old_label.is_file():
+                diffs.update(compare_labels(read_yolo_labels(old_label, width, height), rows))
+            totals.update(CLASS_NAMES[int(c)] for c in rows[:, 0])
+            dropped.update(result["dropped"])
+            handle.write(json.dumps({"image": frame["image"], **result}) + "\n")
+            review_rows.append((result["review_score"], frame["image"], result))
+    review_rows.sort(key=lambda row: (-row[0], row[1]))
+    lines = ["rank,image,review_score,persons,referees,balls,flags"]
+    for rank, (score, image, result) in enumerate(review_rows, 1):
+        classes = Counter(box["cls"] for box in result["boxes"])
+        flags = ";".join(f"{k}={v}" for k, v in sorted(result["review_flags"].items()))
+        lines.append(f"{rank},{image},{score},{result['persons']},{classes[1]},{classes[2]},"
+                     f"{flags}")
+    (out / "review.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    flag_totals = Counter()
+    for _, _, result in review_rows:
+        flag_totals.update(result["review_flags"])
+    prelabel = {
+        "status": "pseudo-label",
+        "method": "teacher: stock COCO person/sports-ball TTA (WBF) + players-v1 roles",
+        "settings": {k: (str(v) if isinstance(v, Path) else v)
+                     for k, v in settings.__dict__.items()},
+        "person_weights_sha256": sha256_file(settings.person_weights),
+        "role_weights_sha256": sha256_file(settings.role_weights),
+        "court": str(Path(court).resolve()) if court else None,
+        "boxes": dict(totals),
+        "dropped_candidates": dict(dropped),
+        "review_flags": dict(flag_totals),
+        "vs_source_labels": dict(diffs),
+    }
+    result = {
+        **{k: v for k, v in source.items() if k not in ("prelabel", "packages")},
+        "batch_version": 2,
+        "created_utc": _utc_now(),
+        "source_batch": str(batch),
+        "prelabel": prelabel,
+    }
+    result["packages"] = write_annotation_packages(out, TEACHER_CLASSES)
+    _write_json(out / "batch.json", result)
+    return result
+
+
+def midpoints(batch: Path, video: Path, out: Path, group_registry=None) -> dict:
+    """Unlabeled frames halfway between each pair of a batch's frames (training only).
+
+    Doubles a sparse training group's density (4 s -> ~2 s spacing) without touching the
+    original batch; label them with ``teacher``. Refuses quarantined groups.
+    """
+    batch, out = Path(batch).resolve(), Path(out).resolve()
+    source = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
+    group_id = check_group_id(source["group_id"])
+    if group_id in load_quarantine():
+        raise ValueError(f"{group_id} is quarantined; extra frames are for training groups only")
+    video_sha256 = sha256_file(Path(video))
+    if video_sha256 != source["video"]["sha256"]:
+        raise ValueError(f"{video} is not the batch's source video")
+    indices = sorted(frame["frame_index"] for frame in source["frames"])
+    wanted = sorted({(a + b) // 2 for a, b in pairwise(indices)} - set(indices))
+    fps = float(source["video"]["fps"])
+    registry = load_group_registry() if group_registry is None else group_registry
+    check_registered_span(group_id, video_sha256,
+                          [(wanted[0] / fps, (wanted[-1] + 1) / fps)], registry)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    frames = write_frames(Path(video), wanted, out / "images", group_id)
+    (out / "labels").mkdir(parents=True, exist_ok=True)
+    for frame in frames:
+        (out / "labels" / f"{Path(frame['image']).stem}.txt").write_text("", encoding="utf-8")
+    result = {
+        "kind": "labeling_batch",
+        "batch_version": 1,
+        "created_utc": _utc_now(),
+        "group_id": group_id,
+        "quarantined": False,
+        "video": source["video"],
+        "selection": {"heuristic": f"midpoints between consecutive frames of {batch}",
+                      "selected": len(frames)},
+        "prelabel": None,
+        "frames": frames,
+    }
+    _write_json(out / "batch.json", result)
+    return result
 
 
 # --------------------------------------------------------------------------- export-tracks

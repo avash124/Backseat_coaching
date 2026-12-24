@@ -80,6 +80,8 @@ export interface VideoResults {
   video_id: string;
   status: string;
   video_url: string | null;
+  /** Presigned link to the overlay-1 tracking file (see lib/overlay.ts); null until tracking exists. */
+  overlay_url: string | null;
   plays: Play[];
 }
 

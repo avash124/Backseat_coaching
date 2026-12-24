@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
+import { AnnotatedVideo } from "@/components/annotated-video";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, errorMessage } from "@/lib/api";
@@ -30,7 +31,8 @@ export function Results({ videoId }: { videoId: string }) {
     );
   }
 
-  const { video_url, plays, status } = results.data;
+  const { video_url, overlay_url, plays, status } = results.data;
+  const analyzing = status !== "done";
 
   const jumpTo = (index: number) => {
     setSelected(index);
@@ -44,22 +46,19 @@ export function Results({ videoId }: { videoId: string }) {
     <div className="grid gap-6 lg:grid-cols-[2fr_1fr]">
       <div className="flex flex-col gap-3">
         {video_url ? (
-          <video
-            ref={videoRef}
+          <AnnotatedVideo
             src={video_url}
-            controls
-            playsInline
-            preload="metadata"
-            className="aspect-video w-full rounded-xl bg-black"
-          >
-            Your browser can&apos;t play this video.
-          </video>
+            // An older API may not send the field at all.
+            overlayUrl={overlay_url ?? null}
+            videoRef={videoRef}
+            analyzing={analyzing}
+          />
         ) : (
           <div className="flex aspect-video w-full items-center justify-center rounded-xl bg-muted p-6 text-center text-muted-foreground">
             The video isn&apos;t available to play right now.
           </div>
         )}
-        {status !== "done" && (
+        {analyzing && plays.length > 0 && (
           <p className="text-sm text-muted-foreground">
             This game is still being analyzed, so the list of plays may be incomplete.
           </p>
@@ -68,11 +67,14 @@ export function Results({ videoId }: { videoId: string }) {
 
       <Card size="sm">
         <CardHeader>
-          <CardTitle>Plays ({plays.length})</CardTitle>
+          <CardTitle>{plays.length === 0 ? "Plays" : `Plays (${plays.length})`}</CardTitle>
         </CardHeader>
         <CardContent>
           {plays.length === 0 ? (
-            <p className="text-muted-foreground">No plays were found in this game.</p>
+            <p className="text-muted-foreground">
+              Play detection is coming in a later update. For now you can watch the game with
+              each player tracked on the video.
+            </p>
           ) : (
             <ol className="flex flex-col gap-1">
               {plays.map((play, index) => (

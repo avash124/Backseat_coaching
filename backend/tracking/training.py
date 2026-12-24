@@ -44,6 +44,7 @@ from tracking.datasets.common import (
     MANIFEST_NAME,
     dataset_names,
     file_sha256,
+    label_quality,
     load_data_yaml,
     verify_dataset,
 )
@@ -402,6 +403,7 @@ def train_detector(
                 "manifest_sha256": file_sha256(dataset_dir / MANIFEST_NAME),
                 "names": names,
                 "source_license": manifest.get("source_license"),
+                "label_quality": label_quality(manifest),
             },
             "start_weights": {"model": cfg.model, "path": start_path.as_posix(),
                               "sha256": start_sha256},

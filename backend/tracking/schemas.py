@@ -172,3 +172,174 @@ class RawTracksArtifact(ArtifactModel):
     provenance: dict
     class_names: dict[int, str]
     frames: list[RawFrameTracks]
+
+
+# --- camera_motion.json (tracking agent; see motion.py) ------------------------------
+Matrix3 = tuple[
+    tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]
+]
+
+
+class CameraMotionFrame(ArtifactModel):
+    """Camera motion INTO this processed frame from the previous one."""
+
+    frame_index: int = Field(ge=0)
+    timestamp_s: float = Field(ge=0)
+    # Homography mapping previous-frame pixels to this frame's pixels (row-major).
+    # Identity whenever ok is false.
+    H: Matrix3
+    ok: bool
+    inliers: int = Field(ge=0)
+    # First frame of the video or of a shot (after a cut): no previous frame to chain.
+    reset: bool
+
+
+class CameraMotionArtifact(ArtifactModel):
+    schema_version: Literal["1.0"] = "1.0"
+    motion_version: str
+    video: VideoMetadata
+    provenance: dict
+    # Static broadcast overlays (scoreboard, logos) excluded from motion features.
+    overlay_boxes: list[Box] = Field(default_factory=list)
+    frames: list[CameraMotionFrame]
+
+    @model_validator(mode="after")
+    def chronological_frames(self):
+        previous = -1
+        for frame in self.frames:
+            if frame.frame_index <= previous:
+                raise ValueError("Frames must increase strictly")
+            previous = frame.frame_index
+        if self.frames and not self.frames[0].reset:
+            raise ValueError("The first frame starts a chain and must be a reset")
+        return self
+
+
+# --- ball.json and possession.json (ball agent; roadmap 2.3b) --------------------------
+# Both cover exactly the processed frames of tracks.json, one entry per frame, same
+# frame_index/timestamp_s. Pixel coordinates are original-frame pixels.
+BallState = Literal["observed", "interpolated", "missing"]
+BallMethod = Literal["detected", "held", "ballistic"]
+PossessionState = Literal["player", "in_air", "unknown"]
+
+
+def _check_frames_increase(frames) -> None:
+    previous_index, previous_time = -1, -1.0
+    for frame in frames:
+        if frame.frame_index <= previous_index or frame.timestamp_s <= previous_time:
+            raise ValueError("Frames and timestamps must increase strictly")
+        previous_index, previous_time = frame.frame_index, frame.timestamp_s
+
+
+class BallFrame(ArtifactModel):
+    """The ball in one frame. observed = a selected detection (bbox_xyxy, score);
+    interpolated = filled inside a short gap, by following a holder (method held) or a
+    gravity arc (ballistic); missing = no position (xy null)."""
+
+    frame_index: int = Field(ge=0)
+    timestamp_s: float = Field(ge=0)
+    state: BallState
+    xy: tuple[float, float] | None = None
+    bbox_xyxy: Box | None = None
+    score: float | None = Field(default=None, ge=0, le=1)
+    method: BallMethod | None = None
+    tracklet_id: int | None = Field(default=None, ge=0)
+    # Track whose carry region both gap ends were in (held fills only).
+    holder_hint: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.state == "missing":
+            if self.xy is not None or self.method is not None:
+                raise ValueError("A missing ball has no position or method")
+        elif self.xy is None:
+            raise ValueError(f"A {self.state} ball needs xy")
+        if self.state == "observed" and (self.method != "detected" or self.bbox_xyxy is None):
+            raise ValueError("An observed ball has method detected and a bbox")
+        if self.state == "interpolated" and self.method not in ("held", "ballistic"):
+            raise ValueError("An interpolated ball has method held or ballistic")
+        if self.bbox_xyxy is not None:
+            _check_box(self.bbox_xyxy)
+        return self
+
+
+class BallTracklet(ArtifactModel):
+    tracklet_id: int = Field(ge=0)
+    first_frame_index: int = Field(ge=0)
+    last_frame_index: int = Field(ge=0)
+    detections: int = Field(ge=1)
+    max_score: float = Field(ge=0, le=1)
+    weight: float = Field(ge=0)
+    # Fixed object (scoreboard icon, cooler): never part of the ball path.
+    static: bool
+    selected: bool
+
+
+class BallArtifact(ArtifactModel):
+    """ball.json: per-frame ball position, schema 1.0 (BALL_SCHEMA_VERSION)."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    video: VideoMetadata
+    provenance: dict
+    config: dict
+    stats: dict
+    tracklets: list[BallTracklet] = Field(default_factory=list)
+    frames: list[BallFrame]
+
+    @model_validator(mode="after")
+    def chronological_frames(self):
+        _check_frames_increase(self.frames)
+        ids = {t.tracklet_id for t in self.tracklets if t.selected}
+        if any(f.tracklet_id is not None and f.tracklet_id not in ids for f in self.frames):
+            raise ValueError("Observed frames must come from selected tracklets")
+        return self
+
+
+class PossessionFrameState(ArtifactModel):
+    frame_index: int = Field(ge=0)
+    timestamp_s: float = Field(ge=0)
+    state: PossessionState
+    # The holder's tracks.json track_id (role player) when state is player, else null.
+    track_id: int | None = Field(default=None, ge=0)
+    # Posterior probability of this state given the whole clip.
+    confidence: float = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def holder_only_for_player(self):
+        if (self.state == "player") != (self.track_id is not None):
+            raise ValueError("track_id is set exactly when state is player")
+        return self
+
+
+class PossessionSegment(ArtifactModel):
+    """A maximal run of one state over [start_s, end_s)."""
+
+    state: PossessionState
+    track_id: int | None = Field(default=None, ge=0)
+    start_frame_index: int = Field(ge=0)
+    end_frame_index: int = Field(ge=0)  # inclusive
+    start_s: float = Field(ge=0)
+    end_s: float = Field(ge=0)
+    mean_confidence: float = Field(ge=0, le=1)
+
+
+class PossessionArtifact(ArtifactModel):
+    """possession.json: who has the ball, schema 1.0 (BALL_SCHEMA_VERSION)."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    video: VideoMetadata
+    provenance: dict
+    config: dict
+    summary: dict
+    segments: list[PossessionSegment]
+    frames: list[PossessionFrameState]
+
+    @model_validator(mode="after")
+    def consistent(self):
+        _check_frames_increase(self.frames)
+        for k, segment in enumerate(self.segments):
+            if segment.end_frame_index < segment.start_frame_index:
+                raise ValueError("Segments must not end before they start")
+            if k and segment.start_frame_index <= self.segments[k - 1].end_frame_index:
+                raise ValueError("Segments must be ordered and disjoint")
+        return self

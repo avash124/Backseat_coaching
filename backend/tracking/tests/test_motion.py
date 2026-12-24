@@ -1,0 +1,201 @@
+import json
+from fractions import Fraction
+
+import av
+import cv2
+import numpy as np
+import pytest
+
+from tracking.config import DecodeConfig, MotionConfig, ShotConfig
+from tracking.motion import (
+    CameraMotion,
+    _phase_shift,
+    apply_homography,
+    compute_camera_motion,
+    detect_static_overlays,
+    estimate_motion,
+    motion_mask,
+    plausible,
+)
+from tracking.schemas import CameraMotionArtifact
+
+
+def texture(height=360, width=640, seed=0):
+    rng = np.random.default_rng(seed)
+    noise = rng.integers(0, 256, (height, width), dtype=np.uint8)
+    blurred = cv2.GaussianBlur(noise, (0, 0), 2.0)
+    return cv2.normalize(blurred, None, 0, 255, cv2.NORM_MINMAX)
+
+
+def shift(image, dx, dy):
+    matrix = np.float32([[1, 0, dx], [0, 1, dy]])
+    return cv2.warpAffine(image, matrix, image.shape[::-1], borderMode=cv2.BORDER_REFLECT)
+
+
+def test_recovers_a_pan_as_a_translation_homography():
+    prev = texture()
+    estimate = estimate_motion(prev, shift(prev, 5.0, -3.0))
+    assert estimate.ok and estimate.inliers >= 100
+    assert estimate.H.shape == (3, 3) and estimate.H.dtype == np.float64
+    assert estimate.H[2, 2] == pytest.approx(1.0)
+    moved = apply_homography(estimate.H, [[320, 180], [100, 50]])
+    assert moved == pytest.approx(np.array([[325, 177], [105, 47]]), abs=0.3)
+
+
+def test_recovers_a_zoom_and_downscales_large_frames():
+    prev = texture(1080, 1920, seed=1)
+    zoom = np.array([[1.03, 0, -0.03 * 960], [0, 1.03, -0.03 * 540]], np.float32)
+    current = cv2.warpAffine(prev, zoom, (1920, 1080), borderMode=cv2.BORDER_REFLECT)
+    estimate = estimate_motion(prev, current, config=MotionConfig(max_side=640))
+    assert estimate.ok
+    corners = np.array([[200.0, 100.0], [1700.0, 950.0]])
+    expected = corners * 1.03 - np.array([0.03 * 960, 0.03 * 540])
+    assert apply_homography(estimate.H, corners) == pytest.approx(expected, abs=1.5)
+
+
+def test_mask_keeps_a_large_moving_person_out_of_the_estimate():
+    background = texture(seed=2)
+    person = texture(200, 260, seed=3)
+    prev, current = background.copy(), shift(background, 4.0, 0.0)
+    prev[80:280, 200:460] = person
+    current[80:280, 190:450] = person  # the person moves the other way
+    box = (200, 80, 460, 280)
+    estimate = estimate_motion(prev, current, motion_mask(prev.shape, [box]))
+    assert estimate.ok
+    assert apply_homography(estimate.H, [[100, 100]]) == pytest.approx(np.array([[104, 100]]), abs=0.3)
+
+
+def test_flat_frames_fail_with_identity():
+    flat = np.full((360, 640), 128, np.uint8)
+    estimate = estimate_motion(flat, flat)
+    assert not estimate.ok
+    assert np.array_equal(estimate.H, np.eye(3))
+
+
+def test_mask_and_frames_must_match_in_size():
+    with pytest.raises(ValueError):
+        estimate_motion(texture(), texture(180, 320))
+    with pytest.raises(ValueError):
+        estimate_motion(texture(), texture(), np.ones((10, 10), np.uint8))
+
+
+def test_implausible_jumps_are_rejected():
+    config = MotionConfig()
+    assert plausible(np.eye(3), 640, 360, config)
+    jump = np.eye(3)
+    jump[0, 2] = 300  # 300 px in one frame on a 640 px image
+    assert not plausible(jump, 640, 360, config)
+    assert not plausible(np.diag((1.5, 1.5, 1.0)), 640, 360, config)
+
+
+def sharp_logo():
+    logo = np.zeros((40, 120), np.uint8)
+    cv2.putText(logo, "HOME 2", (4, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 255, 2)
+    return logo
+
+
+def test_static_overlay_is_found_only_when_the_camera_moves():
+    scene = texture(720, 1280, seed=4)
+    logo = sharp_logo()
+    frames = []
+    for k in range(12):
+        frame = scene[0:360, k * 50 : k * 50 + 640].copy()
+        frame[300:340, 260:380] = logo
+        frames.append(frame)
+    boxes = detect_static_overlays(frames, MotionConfig())
+    assert len(boxes) == 1
+    x1, y1, x2, y2 = boxes[0]
+    assert x1 <= 262 and y1 <= 302 and x2 >= 378 and y2 >= 338
+    assert (x2 - x1) * (y2 - y1) < 3 * 120 * 40
+    # A fixed camera: everything is static, so nothing is reported.
+    assert detect_static_overlays([frames[0]] * 12, MotionConfig()) == []
+
+
+@pytest.mark.parametrize("logo", [None, sharp_logo()], ids=["scene", "scene and logo"])
+def test_phase_shift_measures_a_pan_and_leaves_its_inputs_alone(logo):
+    scene = texture(360, 700, seed=8).astype(np.float32)
+    first, second = scene[:, :640].copy(), scene[:, 12:652].copy()
+    if logo is not None:
+        first[300:340, 260:380] = second[300:340, 260:380] = logo
+    before = first.copy(), second.copy()
+    assert _phase_shift(first, second) == pytest.approx(12.0, abs=0.5)
+    # cv2.phaseCorrelate scales float32 images in place, and the caller reuses its frames.
+    assert np.array_equal(first, before[0]) and np.array_equal(second, before[1])
+
+
+def test_people_running_past_a_fixed_camera_are_not_a_pan():
+    floor = texture(720, 1280, seed=9)
+    rng = np.random.default_rng(3)
+    people = [
+        (rng.integers(0, 700), rng.integers(150, 570), texture(150, 60, seed=20 + k))
+        for k in range(10)
+    ]
+    frames = []
+    for k in range(12):  # a fast break: everyone moves 40 px the same way between samples
+        frame = floor.copy()
+        for x, y, person in people:
+            frame[y : y + 150, x + 40 * k : x + 40 * k + 60] = person
+        frames.append(frame)
+    assert detect_static_overlays(frames, MotionConfig()) == []
+
+
+def _write_video(path, frames, fps=30):
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width, stream.height = frames[0].shape[1], frames[0].shape[0]
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "12", "bf": "0"}
+        for index, gray in enumerate(frames):
+            frame = av.VideoFrame.from_ndarray(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), "bgr24")
+            frame.pts, frame.time_base = index, Fraction(1, fps)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+
+def test_camera_motion_artifact_chains_a_pan_and_resets_at_a_cut(tmp_path):
+    wide = texture(360, 1400, seed=5)
+    # A different shot: brighter and lower-contrast, so its value histogram differs.
+    other = (texture(360, 640, seed=6) // 4 + 180).astype(np.uint8)
+    frames = [wide[:, 3 * k : 3 * k + 640] for k in range(20)] + [other] * 10
+    video = tmp_path / "pan.mp4"
+    _write_video(video, frames)
+    detections = tmp_path / "detections.jsonl"
+    with detections.open("w") as handle:
+        for index in range(len(frames)):
+            rows = [[10, 10, 60, 160, 0.9, 0]] if index % 2 else []
+            handle.write(
+                json.dumps(
+                    {
+                        "frame_index": index,
+                        "timestamp_s": index / 30,
+                        "detections": rows,
+                        "class_scores": [[0.9, 0.0]] * len(rows),
+                    }
+                )
+                + "\n"
+            )
+    header = {"video": {"width": 640, "height": 360, "fps": 30.0}, "provenance": {}}
+    output = tmp_path / "camera_motion.json"
+    stats = compute_camera_motion(
+        video,
+        detections,
+        output,
+        header,
+        DecodeConfig(),
+        ShotConfig(threshold=0.2, min_shot_seconds=0.1),
+        MotionConfig(detect_overlays=False),
+    )
+    assert stats["frames"] == 30 and stats["resets"] == 2
+    assert stats["camera_moving"]
+    motion = CameraMotion.load(output)
+    assert isinstance(motion.artifact, CameraMotionArtifact)
+    assert motion.is_reset(0) and motion.is_reset(20) and not motion.is_reset(5)
+    step = motion.estimate(5)
+    assert step.ok
+    # Content moves left by 3 px per frame when the window slides right.
+    assert apply_homography(step.H, [[320, 180]]) == pytest.approx(np.array([[317, 180]]), abs=0.3)
+    cumulative = motion.cumulative()
+    assert apply_homography(cumulative[19], [[400, 180]]) == pytest.approx(np.array([[343, 180]]), abs=1.5)
+    assert np.allclose(cumulative[20], np.eye(3))

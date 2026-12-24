@@ -9,9 +9,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Runs on main are never cancelled (a
+# deploy must not stop halfway); they queue and run in order, so an older commit
+# can't be deployed over a newer one. If several pile up, only the newest waits.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   frontend:
@@ -75,8 +78,7 @@ jobs:
       DATABASE_URL: postgresql+psycopg://nextup:nextup@localhost:5432/nextup
       TEST_DATABASE_URL: postgresql+psycopg://nextup:nextup@localhost:5432/nextup_test
       # app.config.Settings requires these. Nothing in this job connects to them:
-      # the tests stub object storage and Celery.
-      REDIS_URL: redis://localhost:6379/0
+      # the tests stub object storage and the Modal launch.
       S3_ENDPOINT_URL: http://localhost:9000
       S3_ACCESS_KEY: ci-not-a-secret
       S3_SECRET_KEY: ci-not-a-secret
@@ -148,3 +150,100 @@ jobs:
 
       - name: Run tracking tests
         run: uv run --no-sync python -m pytest tracking/tests -q
+
+  # Continuous deployment: only for a push to main, and only once all three jobs
+  # above have passed. Order matters: the API (and its migration) first, then the
+  # Modal job it launches, then the frontend that calls the API. Setup and secrets:
+  # the "Deploy" section of docs/ci-cd.md.
+  deploy:
+    name: Deploy to production
+    needs: [frontend, api, tracking]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    # One deploy at a time, never cancelled halfway, including a rollback started by
+    # re-running an older run's deploy job.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Get the repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Railway builds backend/Dockerfile, runs `alembic upgrade head` before the new
+      # version starts, and moves traffic once /health answers (.railway/railway.ts).
+      # backend/.railwayignore limits the upload to what the image needs.
+      - name: Deploy the API to Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: >-
+          npx --yes @railway/cli@5.74.0 up backend --path-as-root
+          --service api --ci --message "$GITHUB_SHA"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.12.0"
+          working-directory: backend
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          cache-suffix: deploy
+
+      - name: Create the Python environment
+        working-directory: backend
+        run: uv venv
+
+      # Base dependencies include the Modal client. The job's image (PyTorch, CUDA)
+      # is built on Modal, not here.
+      - name: Install the Modal client
+        working-directory: backend
+        run: uv pip install -r pyproject.toml
+
+      - name: Deploy the tracking job to Modal
+        working-directory: backend
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: uv run --no-sync modal deploy -m tracking.remote.job --env main
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/next-up/package-lock.json
+
+      - name: Install the Vercel CLI
+        run: npm install --global vercel@65.15.0
+
+      # These run from the repository root: the Vercel project's Root Directory
+      # setting (frontend/next-up) points the CLI at the app.
+      - name: Fetch the Vercel project settings and production variables
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+
+      # The build runs here, so a broken build stops before anything goes live. With
+      # SENTRY_AUTH_TOKEN set, it also uploads source maps (frontend/next-up/next.config.ts).
+      - name: Build the frontend
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: vercel build --prod --token="$VERCEL_TOKEN"
+
+      - name: Deploy the frontend to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
