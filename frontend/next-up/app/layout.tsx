@@ -9,7 +9,7 @@ const geist = Geist({ variable: "--font-sans", subsets: ["latin"] });
 
 export const metadata: Metadata = {
   title: { default: "Next-Up", template: "%s | Next-Up" },
-  description: "Upload your game film and get every play broken down for review.",
+  description: "Upload your game film and watch it back with every player tracked on the video.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

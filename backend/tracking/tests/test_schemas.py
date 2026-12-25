@@ -142,3 +142,9 @@ def test_raw_tracks_artifact_requires_scores_and_confirmation():
     del payload["frames"][0]["tracks"][0]["confirmed"]
     with pytest.raises(ValidationError):
         RawTracksArtifact.model_validate(payload)
+
+
+def test_artifacts_from_before_times_were_the_files_own_still_load():
+    old = artifact_1_1().model_dump()
+    old["video"]["timestamp_origin"] = "first_decoded_frame"
+    assert TracksArtifact.model_validate(old).video.timestamp_origin == "first_decoded_frame"

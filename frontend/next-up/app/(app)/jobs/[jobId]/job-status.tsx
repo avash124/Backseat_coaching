@@ -6,10 +6,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
+import { TryAgain } from "@/components/try-again";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ApiError, api, errorMessage } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 const POLL_MS = 2000;
 
@@ -44,18 +46,31 @@ export function JobStatus({ jobId }: { jobId: string }) {
     );
   }
 
-  if (status === "failed") {
+  if (job.data?.status === "failed") {
     return (
       <div className="flex flex-col gap-4">
         <Alert variant="destructive">
           <AlertTitle>We couldn&apos;t analyze this game</AlertTitle>
           <AlertDescription>
-            {job.data?.error || "Something went wrong while analyzing the video."}
+            {job.data.error || "Something went wrong while analyzing the video."}
           </AlertDescription>
         </Alert>
-        <Link href="/upload" className={buttonVariants({ className: "self-start" })}>
-          Upload a game
-        </Link>
+        {job.data.can_retry ? (
+          <TryAgain videoId={job.data.video_id} replace>
+            <Link href="/upload" className={cn(buttonVariants({ variant: "outline" }))}>
+              Upload a game
+            </Link>
+          </TryAgain>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <Link href="/upload" className={buttonVariants()}>
+              Upload a game
+            </Link>
+            <Link href="/videos" className={cn(buttonVariants({ variant: "outline" }))}>
+              My games
+            </Link>
+          </div>
+        )}
       </div>
     );
   }

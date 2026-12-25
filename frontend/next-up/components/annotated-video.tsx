@@ -1,8 +1,19 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { Loader2, Maximize, Minimize } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { errorMessage } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
   contentRect,
@@ -15,6 +26,8 @@ import {
   type OverlayWorkerMessage,
   type Rect,
 } from "@/lib/overlay";
+import { cn } from "@/lib/utils";
+import { shouldRenewLink } from "@/lib/video-link";
 
 type OverlayState =
   | { status: "loading"; bytes: number }
@@ -116,14 +129,18 @@ function useOverlayCanvas(
   options: DrawOptions,
 ) {
   const { boxes: showBoxes, ids: showIds, referees: showReferees } = options;
+  // The time of the frame on screen, where the browser reports it. On a paused video,
+  // video.currentTime can be nearer to the next frame, and boxes would be drawn for that one.
+  const frameTime = useRef<number | null>(null);
 
   useEffect(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     const context = canvas?.getContext("2d");
-    if (!video || !canvas || !context || !overlay) return;
+    if (!video || !canvas || !context) return;
 
-    const draw = (time: number) => {
+    const draw = () => {
+      if (!overlay) return; // frameTime is kept all the same, for when the boxes arrive
       const ratio = window.devicePixelRatio || 1;
       const width = video.clientWidth;
       const height = video.clientHeight;
@@ -138,19 +155,24 @@ function useOverlayCanvas(
       if (!showBoxes) return;
 
       const picture = contentRect(width, height, video.videoWidth, video.videoHeight);
+      const time = frameTime.current ?? video.currentTime;
       const frame = findFrame(overlay.t, time, overlay.frameInterval);
       if (!picture || frame < 0) return;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       drawBoxes(context, overlay, frameBoxes(overlay, frame, showReferees), picture, showIds);
     };
-    const redraw = () => draw(video.currentTime);
+    // Until the frame it moves to is reported, currentTime is the best guess.
+    const forgetFrame = () => {
+      frameTime.current = null;
+    };
 
     // Frame-accurate where supported: the callback carries the presented frame's time.
     let stopLoop: () => void;
     if (typeof video.requestVideoFrameCallback === "function") {
       let handle = 0;
       const onFrame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
-        draw(metadata.mediaTime);
+        frameTime.current = metadata.mediaTime;
+        draw();
         handle = video.requestVideoFrameCallback(onFrame);
       };
       handle = video.requestVideoFrameCallback(onFrame);
@@ -158,7 +180,7 @@ function useOverlayCanvas(
     } else {
       let handle = 0;
       const tick = () => {
-        redraw();
+        draw();
         handle = video.paused ? 0 : requestAnimationFrame(tick);
       };
       const start = () => {
@@ -173,20 +195,134 @@ function useOverlayCanvas(
       };
     }
 
-    const events = ["seeked", "pause", "loadedmetadata"] as const;
-    for (const name of events) video.addEventListener(name, redraw);
-    const resize = new ResizeObserver(redraw);
+    // "emptied" comes when a new link replaces the old one, and the picture goes.
+    const events = ["seeked", "pause", "loadedmetadata", "emptied"] as const;
+    for (const name of events) video.addEventListener(name, draw);
+    video.addEventListener("seeking", forgetFrame);
+    const resize = new ResizeObserver(draw);
     resize.observe(video);
-    redraw();
+    draw();
 
     return () => {
       stopLoop();
-      for (const name of events) video.removeEventListener(name, redraw);
+      for (const name of events) video.removeEventListener(name, draw);
+      video.removeEventListener("seeking", forgetFrame);
       resize.disconnect();
       context.setTransform(1, 0, 0, 1, 0, 0);
       context.clearRect(0, 0, canvas.width, canvas.height);
     };
   }, [videoRef, canvasRef, overlay, showBoxes, showIds, showReferees]);
+}
+
+/**
+ * Keeps the video going past the life of its link: when the link stops working, gets a new one and
+ * carries on from the same moment.
+ */
+function useVideoLink(
+  videoRef: RefObject<HTMLVideoElement | null>,
+  renewSrc: () => Promise<string | null>,
+) {
+  // When the video got its current link, and when that link first gave us the video.
+  const givenAt = useRef(0);
+  const loadedAt = useRef<number | null>(null);
+  // Whether the coach wants it playing. video.paused can't say: browsers pause a video that fails.
+  const playing = useRef(false);
+  const resumeAt = useRef<{ time: number; speed: number } | null>(null);
+  const [broken, setBroken] = useState(false);
+
+  const renewal = useMutation({
+    mutationFn: renewSrc,
+    onSuccess: (src) => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (!src) {
+        setBroken(true);
+        return;
+      }
+      // A link that never loaded leaves the video at 0, so keep the moment from before it.
+      resumeAt.current ??= { time: video.currentTime, speed: video.playbackRate };
+      // Not through a prop: a public link comes back unchanged, and React would skip it.
+      video.src = src;
+    },
+  });
+
+  return {
+    // With the new link here, there is still no picture until onSeeked.
+    renewing: renewal.isPending || (renewal.isSuccess && !broken),
+    problem: renewal.isError
+      ? errorMessage(renewal.error)
+      : broken
+        ? "Check your internet connection and reload the video. If it still won't play, the file may be damaged or in a format this browser can't show."
+        : null,
+    reload: () => {
+      setBroken(false);
+      renewal.mutate();
+    },
+    onPlay: () => {
+      playing.current = true;
+    },
+    onPause: () => {
+      if (!videoRef.current?.error) playing.current = false;
+    },
+    onLoadStart: () => {
+      givenAt.current = Date.now();
+      loadedAt.current = null;
+    },
+    onLoadedMetadata: () => {
+      const video = videoRef.current;
+      if (!video) return;
+      loadedAt.current = Date.now();
+      if (!resumeAt.current) return;
+      video.currentTime = resumeAt.current.time;
+      video.playbackRate = resumeAt.current.speed;
+      resumeAt.current = null;
+      if (playing.current) video.play().catch(() => {}); // the coach can still press play
+    },
+    onSeeked: () => {
+      if (renewal.isSuccess) renewal.reset();
+    },
+    onError: () => {
+      const error = videoRef.current?.error;
+      console.warn("Game video failed:", error?.code, error?.message);
+      if (shouldRenewLink(givenAt.current, loadedAt.current, Date.now())) renewal.mutate();
+      else setBroken(true);
+    },
+  };
+}
+
+/** Safari on iPhones, which only lets a bare video go full screen. */
+type IPhoneVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+
+/** Full screen for the player together with its boxes, where the browser allows that. */
+function useFullscreen(
+  playerRef: RefObject<HTMLElement | null>,
+  videoRef: RefObject<HTMLVideoElement | null>,
+) {
+  const [active, setActive] = useState(false);
+
+  useEffect(() => {
+    const update = () => setActive(document.fullscreenElement === playerRef.current);
+    document.addEventListener("fullscreenchange", update);
+    return () => document.removeEventListener("fullscreenchange", update);
+  }, [playerRef]);
+
+  const toggle = () => {
+    if (active) document.exitFullscreen();
+    else if (playerRef.current?.requestFullscreen) playerRef.current.requestFullscreen();
+    else (videoRef.current as IPhoneVideo | null)?.webkitEnterFullscreen?.();
+  };
+
+  return { active, toggle };
+}
+
+/**
+ * Plays or pauses when the picture is clicked. Chrome and Edge do that by themselves, but not once
+ * controlsList has taken their full-screen button away. Other browsers don't have controlsList.
+ */
+function playOrPause({ currentTarget: video }: MouseEvent<HTMLVideoElement>) {
+  if (!("controlsList" in video)) return;
+  if (video.paused) video.play().catch(() => {}); // the coach can still press play
+  else video.pause();
 }
 
 function Toggle({
@@ -220,22 +356,28 @@ function Toggle({
  */
 export function AnnotatedVideo({
   src,
+  renewSrc,
   overlayUrl,
   videoRef,
   analyzing,
 }: {
   src: string;
+  /** Gets a new link for the same video when `src` stops working. */
+  renewSrc: () => Promise<string | null>;
   overlayUrl: string | null;
   videoRef: RefObject<HTMLVideoElement | null>;
   /** The game is still being processed, so tracking may simply not exist yet. */
   analyzing: boolean;
 }) {
+  const playerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [showBoxes, setShowBoxes] = useState(true);
   const [showIds, setShowIds] = useState(true);
   const [showReferees, setShowReferees] = useState(false);
   const overlay = useOverlay(overlayUrl);
   const ready = overlay?.status === "ready" ? overlay.overlay : null;
+  const link = useVideoLink(videoRef, renewSrc);
+  const fullscreen = useFullscreen(playerRef, videoRef);
 
   useOverlayCanvas(videoRef, canvasRef, ready, {
     boxes: showBoxes,
@@ -244,15 +386,35 @@ export function AnnotatedVideo({
   });
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="relative overflow-hidden rounded-xl bg-black">
+    <div
+      ref={playerRef}
+      className={cn("flex flex-col gap-3", fullscreen.active && "dark bg-background text-foreground")}
+    >
+      <div
+        className={cn(
+          "relative overflow-hidden bg-black",
+          fullscreen.active ? "min-h-0 flex-1" : "rounded-xl",
+        )}
+      >
         <video
           ref={videoRef}
           src={src}
           controls
+          // The browser's own full screen leaves the boxes behind, so ours replaces it.
+          controlsList="nofullscreen"
           playsInline
           preload="metadata"
-          className="aspect-video w-full object-contain"
+          className={cn(
+            "w-full object-contain [&::-webkit-media-controls-fullscreen-button]:hidden",
+            fullscreen.active ? "h-full" : "aspect-video",
+          )}
+          onClick={playOrPause}
+          onPlay={link.onPlay}
+          onPause={link.onPause}
+          onLoadStart={link.onLoadStart}
+          onLoadedMetadata={link.onLoadedMetadata}
+          onSeeked={link.onSeeked}
+          onError={link.onError}
         >
           Your browser can&apos;t play this video.
         </video>
@@ -262,31 +424,56 @@ export function AnnotatedVideo({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 size-full"
         />
+        {link.renewing && (
+          <p
+            role="status"
+            className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-3 py-1 text-sm whitespace-nowrap text-white"
+          >
+            Reconnecting to the video…
+          </p>
+        )}
       </div>
 
-      {overlay === null && (
-        <p className="text-sm text-muted-foreground">
-          {analyzing
-            ? "Player tracking will show on the video once the analysis finishes."
-            : "There's no player tracking for this game yet."}
-        </p>
+      {link.problem && (
+        <div className={cn("flex flex-col gap-3", fullscreen.active && "px-4")}>
+          <Alert variant="destructive">
+            <AlertTitle>We can&apos;t play this video</AlertTitle>
+            <AlertDescription>{link.problem}</AlertDescription>
+          </Alert>
+          <Button className="self-start" onClick={link.reload}>
+            Reload video
+          </Button>
+        </div>
       )}
-      {overlay?.status === "loading" && (
-        <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
-          <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
-          <span className="tabular-nums">
-            Loading player tracking{overlay.bytes > 0 && ` (${formatBytes(overlay.bytes)})`}…
-          </span>
-        </p>
-      )}
-      {overlay?.status === "error" && (
-        <p className="text-sm text-muted-foreground" role="status">
-          We couldn&apos;t load the player tracking for this game, so the video is playing without
-          it. Reloading the page may help.
-        </p>
-      )}
-      {ready && (
-        <div className="flex flex-col gap-2">
+
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-x-5 gap-y-3",
+          fullscreen.active && "px-4 pb-3",
+        )}
+      >
+        {overlay === null && (
+          <p className="text-sm text-muted-foreground">
+            {analyzing
+              ? "Player tracking will show on the video once the analysis finishes."
+              : "There's no player tracking for this game yet."}
+          </p>
+        )}
+        {overlay?.status === "loading" && (
+          <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+            <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden="true" />
+            <span className="tabular-nums">
+              Loading player tracking{overlay.bytes > 0 && ` (${formatBytes(overlay.bytes)})`}…
+            </span>
+          </p>
+        )}
+        {overlay?.status === "error" && (
+          <p className="text-sm text-muted-foreground" role="status">
+            We couldn&apos;t load the player tracking for this game, so the video is playing
+            without it. Reloading the page may help.
+          </p>
+        )}
+        {ready && (
           <fieldset className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <legend className="sr-only">Tracking overlay</legend>
             <Toggle checked={showBoxes} onChange={setShowBoxes}>
@@ -300,12 +487,17 @@ export function AnnotatedVideo({
               Show referees &amp; others
             </Toggle>
           </fieldset>
-          <p className="text-sm text-muted-foreground">
-            Solid boxes are where the tracker saw someone. Dashed boxes are its best guess
-            between sightings. IDs follow one person through the clip; they aren&apos;t jersey
-            numbers.
-          </p>
-        </div>
+        )}
+        <Button variant="outline" onClick={fullscreen.toggle}>
+          {fullscreen.active ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}
+          {fullscreen.active ? "Exit full screen" : "Full screen"}
+        </Button>
+      </div>
+      {ready && !fullscreen.active && (
+        <p className="text-sm text-muted-foreground">
+          Solid boxes are where the tracker saw someone. Dashed boxes are its best guess between
+          sightings. IDs follow one person through the clip; they aren&apos;t jersey numbers.
+        </p>
       )}
     </div>
   );

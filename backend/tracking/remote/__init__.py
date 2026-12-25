@@ -1,4 +1,4 @@
-"""Modal entry points — the only place in the repo that imports `modal`.
+"""What runs on Modal. (The API only starts it: see app/launcher.py.)
 
 Named `remote/` rather than `modal/` on purpose: a local package named `modal` will
 shadow the pip package the moment anything runs with this directory on sys.path.

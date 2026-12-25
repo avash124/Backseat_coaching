@@ -63,8 +63,28 @@ export interface Job {
   id: string;
   video_id: string;
   status: JobStatus;
-  pipeline_version: string;
+  /** Null until the job has succeeded. */
+  pipeline_version: string | null;
+  /** Why it failed, written for a coach. */
   error: string | null;
+  /** It failed, but analyzing the same video again could work. */
+  can_retry: boolean;
+}
+
+export type VideoStatus = "uploading" | "processing" | "done" | "failed";
+
+export interface Video {
+  id: string;
+  filename: string;
+  status: VideoStatus;
+  /** When the upload started, as an ISO timestamp. */
+  created_at: string;
+  /** Null until an analysis has measured it. */
+  duration_s: number | null;
+  /** The newest job; null while the upload isn't finished. */
+  job_id: string | null;
+  /** That job failed, but analyzing the same video again could work. */
+  can_retry: boolean;
 }
 
 export interface Play {
@@ -78,7 +98,8 @@ export interface Play {
 
 export interface VideoResults {
   video_id: string;
-  status: string;
+  status: VideoStatus;
+  /** Presigned: stops working an hour after it was issued (see lib/video-link.ts). */
   video_url: string | null;
   /** Presigned link to the overlay-1 tracking file (see lib/overlay.ts); null until tracking exists. */
   overlay_url: string | null;
@@ -98,8 +119,15 @@ export const api = {
     request<{ job_id: string }>("POST", `/uploads/${videoId}/confirm`),
   cancelUpload: (videoId: string) => request<void>("DELETE", `/uploads/${videoId}`),
   getJob: (jobId: string) => request<Job>("GET", `/jobs/${jobId}`),
+  /** The coach's games, newest first. */
+  listVideos: () => request<{ videos: Video[] }>("GET", "/videos"),
   getResults: (videoId: string) =>
     request<VideoResults>("GET", `/videos/${videoId}/results`),
+  /** Analyze the stored video again. */
+  reprocessVideo: (videoId: string) =>
+    request<{ job_id: string }>("POST", `/videos/${videoId}/reprocess`),
+  /** Delete a game and everything made from it. */
+  deleteVideo: (videoId: string) => request<void>("DELETE", `/videos/${videoId}`),
 };
 
 /** A plain-language message for anything thrown while loading a game or job. */
@@ -130,6 +158,14 @@ export function uploadErrorMessage(error: unknown): string {
       case 422:
         return "This file doesn't look like a playable video. Please export it again as MP4 or MOV and retry.";
     }
+  }
+  return errorMessage(error);
+}
+
+/** Like errorMessage, plus the reasons the server can refuse to analyze a game again. */
+export function reprocessErrorMessage(error: unknown): string {
+  if (error instanceof ApiError && error.status === 409) {
+    return "This game can't be analyzed again right now. It's either being analyzed already, or its video is no longer stored and needs to be uploaded again.";
   }
   return errorMessage(error);
 }

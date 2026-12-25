@@ -7,7 +7,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str
-    redis_url: str
 
     s3_endpoint_url: str
     s3_region: str = "us-east-1"
@@ -25,7 +24,17 @@ class Settings(BaseSettings):
     supabase_jwt_aud: str = "authenticated"
 
     frontend_origin: str = "http://localhost:3000"
-    pipeline_version: str = "v0-stub"
+
+    # The GPU job (tracking/remote/job.py). The Modal client finds its own credentials: the
+    # MODAL_TOKEN_ID and MODAL_TOKEN_SECRET variables, or ~/.modal.toml on a dev machine.
+    modal_app: str = "nextup-player-inference"
+    modal_function: str = "process_video"
+    modal_environment: str = "main"
+    # How the job reports back: this API's public address, and the secret that signs the call
+    # (NEXTUP_WEBHOOK_SECRET in the Modal secret "nextup-webhook"). With either one blank, as
+    # on a laptop Modal can't reach, a job is finished when its status is next polled.
+    api_public_url: str = ""
+    webhook_secret: str = ""
 
 
 @lru_cache

@@ -10,7 +10,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-DECODE_VERSION = "pyav-v1"
+# v2: frames are turned upright by the angle a phone stores with its video.
+# v3: times are the file's own, like a browser's, not counted from the first picture.
+DECODE_VERSION = "pyav-v3"
 # v3: detect players and referees, one row per box with per-class scores.
 DETECT_VERSION = "people-v3"
 # v3: class-agnostic tracking of all people, tentative observations recorded,

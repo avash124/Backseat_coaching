@@ -14,6 +14,13 @@ from tracking.overlay import (
 from tracking.schemas import FrameTracks, PlayerTrack, TrackInfo, TracksArtifact, VideoMetadata
 
 VIDEO = VideoMetadata(width=1920, height=1080, fps=29.97)
+# When the tracks of artifact() have boxes. Track 3 misses a frame in between, and track 12,
+# whose only box comes before track 3's in the last frame, still sorts after it.
+SPANS = [
+    {"track_id": 3, "role": "player", "start_s": 0.0, "end_s": 0.1},
+    {"track_id": 7, "role": "referee", "start_s": 0.0, "end_s": 0.033},
+    {"track_id": 12, "role": "unknown", "start_s": 0.1, "end_s": 0.1},
+]
 
 
 def box(track_id, bbox, role, observed=True):
@@ -132,7 +139,7 @@ def test_schema_1_0_tracks_are_unknown():
     assert overlay["t"] == [0.5]
 
 
-def _write_tracks(path, source: TracksArtifact):
+def write_tracks(path, source: TracksArtifact):
     top_level = source.model_dump(mode="json", exclude={"frames"})
     with tracks_writer(path, top_level) as save_frame:
         for frame in source.frames:
@@ -142,7 +149,7 @@ def _write_tracks(path, source: TracksArtifact):
 @pytest.mark.parametrize("compress", [True, False])
 def test_streaming_writer_is_byte_identical(tmp_path, compress):
     source = artifact()
-    _write_tracks(tmp_path / "tracks.json", source)
+    write_tracks(tmp_path / "tracks.json", source)
     expected = encode_overlay(build_overlay(source))
 
     stats = write_overlay(tmp_path / "tracks.json", tmp_path / "overlay.json", compress=compress)
@@ -153,6 +160,8 @@ def test_streaming_writer_is_byte_identical(tmp_path, compress):
         "frames": 4,
         "boxes": 6,
         "tracks": 3,
+        "track_spans": SPANS,
+        "span_s": 0.1,
         "raw_bytes": len(expected),
         "written_bytes": len(written),
         "gzip": compress,
@@ -164,17 +173,19 @@ def test_streaming_writer_reads_a_whole_file_artifact(tmp_path):
     source = artifact()
     (tmp_path / "tracks.json").write_text(source.model_dump_json(indent=2), encoding="utf-8")
 
-    write_overlay(tmp_path / "tracks.json", tmp_path / "overlay.json", compress=False)
+    stats = write_overlay(tmp_path / "tracks.json", tmp_path / "overlay.json", compress=False)
 
     assert (tmp_path / "overlay.json").read_bytes() == encode_overlay(build_overlay(source))
+    assert stats["track_spans"] == SPANS
 
 
 def test_empty_artifact(tmp_path):
     empty = TracksArtifact(video=VIDEO, provenance={}, frames=[])
-    _write_tracks(tmp_path / "tracks.json", empty)
-    write_overlay(tmp_path / "tracks.json", tmp_path / "overlay.json", compress=False)
+    write_tracks(tmp_path / "tracks.json", empty)
+    stats = write_overlay(tmp_path / "tracks.json", tmp_path / "overlay.json", compress=False)
     overlay = json.loads((tmp_path / "overlay.json").read_bytes())
     assert overlay == {**build_overlay(empty), "boxes": [], "t": [], "tracks": {}}
+    assert stats["track_spans"] == [] and stats["span_s"] == 0
 
 
 def test_gzip_is_deterministic():

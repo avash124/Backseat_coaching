@@ -1,6 +1,5 @@
 """Phase 2 CV package: decode -> detect -> track -> versioned artifacts.
 
-Deliberately free of FastAPI/Celery imports so this package can be lifted onto a
-Modal GPU function (roadmap 2.1) without dragging the API along. The worker calls
-into `tracking.pipeline`; nothing here calls back into the worker.
+Deliberately free of FastAPI imports, so the GPU function on Modal (remote/job.py) runs
+this package without dragging the API along. Nothing here imports `app`.
 """

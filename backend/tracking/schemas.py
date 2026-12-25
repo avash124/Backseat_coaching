@@ -25,11 +25,17 @@ class ArtifactModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class UnreadableVideo(ValueError):
+    """The film itself is the problem: another try can't work, another file can."""
+
+
 class VideoMetadata(ArtifactModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
     fps: float = Field(gt=0)
-    timestamp_origin: Literal["first_decoded_frame"] = "first_decoded_frame"
+    # media_timeline: times are the file's own, like a browser's video.currentTime. Older
+    # artifacts count from the first picture, which differs only if that isn't at 0.
+    timestamp_origin: Literal["media_timeline", "first_decoded_frame"] = "media_timeline"
 
 
 def _check_box(box: Box):

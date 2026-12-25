@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, api, errorMessage, uploadErrorMessage } from "@/lib/api";
+import {
+  ApiError,
+  api,
+  errorMessage,
+  reprocessErrorMessage,
+  uploadErrorMessage,
+} from "@/lib/api";
 import { getAccessToken } from "@/lib/supabase";
 
 vi.mock("@/lib/supabase", () => ({ getAccessToken: vi.fn(async () => null) }));
@@ -39,7 +45,7 @@ describe("api requests", () => {
 
   it("attaches the access token when there is one", async () => {
     vi.mocked(getAccessToken).mockResolvedValueOnce("token-123");
-    const fetchMock = respond(200, { id: "j", video_id: "v", status: "queued", pipeline_version: "0", error: null });
+    const fetchMock = respond(200, { id: "j", video_id: "v", status: "queued", pipeline_version: "0", error: null, can_retry: false });
 
     await api.getJob("j");
 
@@ -62,6 +68,65 @@ describe("api requests", () => {
     respond(422, { detail: [{ loc: ["body"], msg: "field required" }] });
     const error = await api.confirmUpload("v").catch((e) => e);
     expect(error).toMatchObject({ status: 422, message: "Request failed (422)" });
+  });
+});
+
+describe("games", () => {
+  it("lists the coach's games", async () => {
+    const videos = [
+      {
+        id: "v",
+        filename: "game.mp4",
+        status: "processing",
+        created_at: "2026-12-22T15:30:00Z",
+        duration_s: null,
+        job_id: "j",
+        can_retry: false,
+      },
+    ];
+    const fetchMock = respond(200, { videos });
+
+    await expect(api.listVideos()).resolves.toEqual({ videos });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://localhost:8000/videos");
+    expect(init?.method).toBe("GET");
+  });
+
+  it("deletes a game", async () => {
+    const fetchMock = respond(204);
+
+    await expect(api.deleteVideo("v")).resolves.toBeUndefined();
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://localhost:8000/videos/v");
+    expect(init?.method).toBe("DELETE");
+  });
+
+  it("analyzes a game again without sending a body", async () => {
+    const fetchMock = respond(200, { job_id: "j2" });
+
+    await expect(api.reprocessVideo("v")).resolves.toEqual({ job_id: "j2" });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("http://localhost:8000/videos/v/reprocess");
+    expect(init?.method).toBe("POST");
+    expect(init?.body).toBeUndefined();
+  });
+});
+
+describe("reprocessErrorMessage", () => {
+  it("explains why a game can't be analyzed again", () => {
+    const text = reprocessErrorMessage(new ApiError(409, "Video is still processing"));
+    expect(text).toContain("being analyzed already");
+    expect(text).toContain("uploaded again");
+  });
+
+  it.each([
+    [404, "couldn't find that game"],
+    [500, "on our end"],
+  ])("falls back to the general message for a %i", (status, text) => {
+    expect(reprocessErrorMessage(new ApiError(status, "detail"))).toContain(text);
   });
 });
 

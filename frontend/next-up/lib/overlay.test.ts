@@ -102,6 +102,16 @@ describe("parseOverlay", () => {
 });
 
 describe("findFrame", () => {
+  it.each([25, 30, 50, 59.94, 60, 120])("finds boxes for every picture of a %d fps film", (fps) => {
+    // As tracking/remote/job.py writes it: every second frame above 45 fps, times in whole ms.
+    const stride = fps > 45 ? 2 : 1;
+    const t = Array.from({ length: 600 }, (_, i) => Math.round((i * stride * 1000) / fps) / 1000);
+    const { frameInterval } = parseOverlay(overlayFile({ t, boxes: t.map(() => []) }));
+
+    const pictures = Array.from({ length: 599 * stride + 1 }, (_, n) => n / fps);
+    expect(pictures.filter((time) => findFrame(t, time, frameInterval) < 0)).toEqual([]);
+  });
+
   const t = new Float64Array([0, 1 / 30, 2 / 30, 3 / 30, 0.5]); // a gap after frame 3
   const interval = 1 / 30;
 

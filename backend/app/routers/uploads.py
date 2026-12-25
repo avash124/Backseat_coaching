@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app import storage
+from app import launcher, storage
 from app.config import get_settings
 from app.db import get_db
 from app.deps import get_current_user
@@ -20,7 +20,6 @@ from app.schemas import (
     UploadedPart,
     UploadPartsResponse,
 )
-from app.worker.tasks import analyze_video
 
 router = APIRouter(prefix="/uploads", tags=["uploads"])
 
@@ -30,6 +29,11 @@ S3_MAX_PARTS = 10_000
 
 def _part_count(video: Video) -> int:
     return -(-video.size_bytes // video.part_size)
+
+
+def _part_bytes(video: Video, n: int) -> int:
+    """The size part `n` must have. Only the last one may be shorter than part_size."""
+    return min(video.part_size, video.size_bytes - (n - 1) * video.part_size)
 
 
 def _owned_video(db: Session, video_id: uuid.UUID, user: User, lock: bool = False) -> Video:
@@ -50,12 +54,17 @@ def _is_no_such_upload(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "NoSuchUpload"
 
 
-def _list_parts(db: Session, video: Video) -> list[dict]:
+def _list_parts(db: Session, video: Video) -> list[dict] | None:
+    """The parts S3 has so far, or None if it has already assembled them into the video."""
     try:
         return storage.list_parts(video.storage_key, video.upload_id)
     except ClientError as exc:
         if not _is_no_such_upload(exc):
             raise
+        # S3 forgets an upload once the file is assembled. If a confirm got that far and then
+        # failed, the whole video is there, and the coach must not have to send it again.
+        if storage.object_exists(video.storage_key):
+            return None
         # Aborted out from under us (e.g. a bucket lifecycle rule): it cannot be resumed.
         # Conditional, so a GET racing a successful confirm cannot undo "processing".
         db.execute(
@@ -65,6 +74,23 @@ def _list_parts(db: Session, video: Video) -> list[dict]:
         )
         db.commit()
         raise HTTPException(status_code=409, detail="Upload no longer exists") from exc
+
+
+def _assemble(video: Video, parts: list[dict]) -> None:
+    # Every part must have exactly the size the contract gives it, so the object is exactly
+    # the declared size_bytes (already checked against the cap at create). A wrong-sized part
+    # is treated like a missing one: the upload stays resumable.
+    sizes = {p["part_number"]: p["size_bytes"] for p in parts}
+    part_count = _part_count(video)
+    bad = [n for n in range(1, part_count + 1) if sizes.get(n) != _part_bytes(video, n)]
+    if bad:
+        raise HTTPException(
+            status_code=409, detail=f"{len(bad)} part(s) missing or the wrong size"
+        )
+    parts = [p for p in parts if p["part_number"] <= part_count]
+
+    # The server, not the browser, supplies the ETags, so bucket CORS needs no ExposeHeaders.
+    storage.complete_multipart_upload(video.storage_key, video.upload_id, parts)
 
 
 @router.post("", response_model=CreateUploadResponse)
@@ -129,10 +155,16 @@ def list_uploaded_parts(
     user: User = Depends(get_current_user),
 ) -> UploadPartsResponse:
     video = _uploading_video(db, video_id, user)
+    part_count = _part_count(video)
     parts = _list_parts(db, video)
+    if parts is None:  # Nothing left to send, so the browser goes straight on to confirm.
+        parts = [
+            {"part_number": n, "size_bytes": _part_bytes(video, n)}
+            for n in range(1, part_count + 1)
+        ]
     return UploadPartsResponse(
         part_size=video.part_size,
-        part_count=_part_count(video),
+        part_count=part_count,
         uploaded=[
             UploadedPart(part_number=p["part_number"], size_bytes=p["size_bytes"]) for p in parts
         ],
@@ -145,7 +177,6 @@ def confirm_upload(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> ConfirmUploadResponse:
-    settings = get_settings()
     # Row lock: a double-clicked confirm waits here until the first one has committed.
     video = _owned_video(db, video_id, user, lock=True)
     if video.status != "uploading":
@@ -157,25 +188,9 @@ def confirm_upload(
             raise HTTPException(status_code=409, detail=f"Upload is {video.status}, not uploading")
         return ConfirmUploadResponse(job_id=job.id)
 
-    # Every part must have exactly the size the contract gives it, so the object is exactly
-    # the declared size_bytes (already checked against the cap at create). A wrong-sized part
-    # is treated like a missing one: the upload stays resumable.
     parts = _list_parts(db, video)
-    sizes = {p["part_number"]: p["size_bytes"] for p in parts}
-    part_count = _part_count(video)
-    bad = [
-        n
-        for n in range(1, part_count + 1)
-        if sizes.get(n) != min(video.part_size, video.size_bytes - (n - 1) * video.part_size)
-    ]
-    if bad:
-        raise HTTPException(
-            status_code=409, detail=f"{len(bad)} part(s) missing or the wrong size"
-        )
-    parts = [p for p in parts if p["part_number"] <= part_count]
-
-    # The server, not the browser, supplies the ETags, so bucket CORS needs no ExposeHeaders.
-    storage.complete_multipart_upload(video.storage_key, video.upload_id, parts)
+    if parts is not None:
+        _assemble(video, parts)
 
     # Cheap container sniff: MP4 and MOV both open with an ISO-BMFF `ftyp` box.
     # Duration and codec checks need a decoder and belong to the Phase 2 decode stage.
@@ -185,12 +200,7 @@ def confirm_upload(
         db.commit()
         raise HTTPException(status_code=422, detail="Not an MP4/MOV file")
 
-    video.status = "processing"
-    job = Job(video_id=video.id, status="queued", pipeline_version=settings.pipeline_version)
-    db.add(job)
-    db.commit()
-
-    analyze_video.delay(str(job.id))
+    job = launcher.start_job(db, video)
     return ConfirmUploadResponse(job_id=job.id)
 
 
@@ -206,5 +216,7 @@ def abort_upload(
     except ClientError as exc:
         if not _is_no_such_upload(exc):
             raise
+    # Usually there is no file yet, but S3 may already have assembled it (see _list_parts).
+    storage.delete_objects([video.storage_key])
     video.status = "failed"
     db.commit()

@@ -21,8 +21,8 @@ from tracking.schemas import RawTracksArtifact, TracksArtifact
 NO_CLEANUP = PostprocessConfig(min_track_s=0, stitch_max_gap_s=0, interpolate_max_gap_s=0)
 
 
-def write_video(path, images, timestamps):
-    with av.open(str(path), "w") as container:
+def write_video(path, images, timestamps, options=None):
+    with av.open(str(path), "w", options=options or {}) as container:
         stream = container.add_stream("libx264", rate=30)
         stream.height, stream.width = images[0].shape[:2]
         stream.pix_fmt = "yuv420p"

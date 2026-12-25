@@ -6,7 +6,7 @@
  *   { schema_version: "overlay-1",
  *     video: { width, height, fps },            // source-video pixels / frame rate
  *     tracks: { "<track_id>": { role } },       // "player" | "referee" | "unknown"
- *     t: [timestamp_s per tracked frame, ascending, from the first decoded frame],
+ *     t: [seconds per tracked frame, ascending, on the clock of video.currentTime],
  *     boxes: [per frame: [[track_id, x1, y1, x2, y2, observed (1|0)], ...]] }
  *
  * No imports, so the worker bundle stays small and Node can run it directly.
@@ -141,8 +141,10 @@ export function overlayTransfer(overlay: Overlay): ArrayBuffer[] {
   return [overlay.t.buffer, overlay.frameStart.buffer, overlay.boxes.buffer] as ArrayBuffer[];
 }
 
-// Slack for float error between the player's clock and the stored timestamps.
-const EPSILON_S = 1e-6;
+// The file's timestamps are rounded to the millisecond, so half a frame interval can come out
+// almost 1 ms short. On 60 fps film only every other frame is tracked, which puts the frames in
+// between exactly half an interval from their neighbours: without this, their boxes blink.
+const SLACK_S = 0.001;
 
 /**
  * The tracked frame nearest `time`, or -1 if none lies within half a frame
@@ -160,7 +162,7 @@ export function findFrame(t: ArrayLike<number>, time: number, frameInterval: num
     else hi = mid;
   }
   const nearest = lo > 0 && time - t[lo - 1] <= Math.abs(t[lo] - time) ? lo - 1 : lo;
-  return Math.abs(t[nearest] - time) <= frameInterval / 2 + EPSILON_S ? nearest : -1;
+  return Math.abs(t[nearest] - time) <= frameInterval / 2 + SLACK_S ? nearest : -1;
 }
 
 export interface Rect {

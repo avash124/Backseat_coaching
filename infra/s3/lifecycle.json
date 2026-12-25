@@ -5,6 +5,12 @@
       "Status": "Enabled",
       "Filter": { "Prefix": "videos/" },
       "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    },
+    {
+      "ID": "expire-staged-job-output",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "staging/" },
+      "Expiration": { "Days": 2 }
     }
   ]
 }
