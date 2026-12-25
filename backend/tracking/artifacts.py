@@ -1,4 +1,4 @@
-"""Local artifact IO. The worker can later upload these using app.storage keys."""
+"""Local artifact IO. remote/job.py uploads the ones the API asks for."""
 
 import hashlib
 import json

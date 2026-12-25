@@ -15,6 +15,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 
+# How the job's error starts when the film itself is the problem (tracking/remote/job.py).
+UNREADABLE = "Unreadable video"
+
 
 def _uuid() -> uuid.UUID:
     return uuid.uuid4()
@@ -63,12 +66,27 @@ class Job(Base):
     video_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("videos.id", ondelete="CASCADE"), index=True
     )
+    # queued -> processing -> done | failed
     status: Mapped[str] = mapped_column(String, default="queued", index=True)
-    pipeline_version: Mapped[str] = mapped_column(String)
+    # The stage versions that ran; unknown until the job reports back.
+    pipeline_version: Mapped[str | None] = mapped_column(String)
+    # Technical detail for us. Coaches get a plain message instead (routers/jobs.py).
     error: Mapped[str | None] = mapped_column(String)
+    # Modal's id for the running job: how a poll finds the result if the webhook never comes.
+    modal_call_id: Mapped[str | None] = mapped_column(String)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Cost per game-hour = sum(est_cost_usd) / sum(videos.duration_s) * 3600 (roadmap 2.7).
+    gpu_seconds: Mapped[float | None] = mapped_column()
+    est_cost_usd: Mapped[float | None] = mapped_column()
+    stage_seconds: Mapped[dict | None] = mapped_column(JSONB)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    @property
+    def can_retry(self) -> bool:
+        """It failed, but analyzing the same film again could work."""
+        return self.status == "failed" and not (self.error or "").startswith(UNREADABLE)
 
 
 class Artifact(Base):

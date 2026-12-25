@@ -80,7 +80,6 @@ jobs:
       # app.config.Settings requires these. Nothing in this job connects to them:
       # the tests stub object storage and the Modal launch.
       S3_ENDPOINT_URL: http://localhost:9000
-      REDIS_URL: redis://localhost:6379/0
       S3_ACCESS_KEY: ci-not-a-secret
       S3_SECRET_KEY: ci-not-a-secret
       S3_BUCKET: nextup

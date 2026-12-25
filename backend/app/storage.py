@@ -1,5 +1,6 @@
 import boto3
 from botocore.client import Config
+from botocore.exceptions import ClientError
 
 from app.config import get_settings
 
@@ -24,6 +25,14 @@ def artifact_key(video_id: str, stage: str, stage_version: str, name: str) -> st
     return f"videos/{video_id}/{stage}/{stage_version}/{name}"
 
 
+def staging_key(job_id: str, name: str) -> str:
+    """Where a job uploads a file before outcomes.apply_outcome files it under its version.
+
+    A prefix of its own, so a bucket rule can expire leftovers (infra/s3/lifecycle.json).
+    """
+    return f"staging/{job_id}/{name}"
+
+
 def presigned_get(key: str, expires: int = 3600) -> str:
     s = get_settings()
     if s.s3_public_url:
@@ -35,10 +44,62 @@ def presigned_get(key: str, expires: int = 3600) -> str:
     )
 
 
-def put_bytes(key: str, data: bytes, content_type: str = "application/json") -> None:
-    _client().put_object(
-        Bucket=get_settings().s3_bucket, Key=key, Body=data, ContentType=content_type
+def presigned_put(key: str, headers: dict[str, str], expires: int = 3600) -> str:
+    """A link for one PUT, which must carry exactly these headers.
+
+    `headers` may hold Content-Type and Content-Encoding. Both are part of the signature and
+    are stored with the object, so a browser later gets them back when it downloads it.
+    """
+    # boto3 names each header without its hyphen: Content-Type is ContentType.
+    signed = {name.replace("-", ""): value for name, value in headers.items()}
+    return _client().generate_presigned_url(
+        "put_object",
+        Params={"Bucket": get_settings().s3_bucket, "Key": key, **signed},
+        ExpiresIn=expires,
     )
+
+
+def object_exists(key: str) -> bool:
+    try:
+        read_head(key, 1)
+    except ClientError as exc:
+        # To a caller that may not list the bucket, S3 reports a missing key as AccessDenied
+        # instead of NoSuchKey. The API may not list it, on purpose (infra/s3/bucket-policy.json),
+        # but may read every key it asks about (api-iam-policy.json), so here both mean "no".
+        # Bad credentials still raise: they have codes of their own. Only a GET shows them; S3
+        # answers a refused HEAD request with a bare 403.
+        if exc.response["Error"]["Code"] in ("NoSuchKey", "AccessDenied"):
+            return False
+        raise
+    return True
+
+
+def copy_object(source_key: str, target_key: str) -> None:
+    """Server-side copy that keeps Content-Type and Content-Encoding. Overwrites the target."""
+    bucket = get_settings().s3_bucket
+    _client().copy_object(
+        Bucket=bucket,
+        Key=target_key,
+        CopySource={"Bucket": bucket, "Key": source_key},
+        MetadataDirective="COPY",
+    )
+
+
+def delete_objects(keys: list[str]) -> None:
+    """Delete any number of objects. Keys that don't exist are fine; any other failure raises.
+
+    Takes keys, not a prefix: the API's credentials may not list the bucket
+    (infra/s3/bucket-policy.json), and the database knows every key it wrote.
+    """
+    client = _client()
+    for start in range(0, len(keys), 1000):  # the most S3 takes in one request
+        resp = client.delete_objects(
+            Bucket=get_settings().s3_bucket,
+            Delete={"Objects": [{"Key": k} for k in keys[start : start + 1000]], "Quiet": True},
+        )
+        # S3 answers 200 even if it could not delete some of the keys.
+        if errors := resp.get("Errors"):
+            raise ClientError({"Error": errors[0]}, "DeleteObjects")
 
 
 def create_multipart_upload(key: str, content_type: str) -> str:

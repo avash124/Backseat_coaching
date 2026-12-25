@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
 import { AnnotatedVideo } from "@/components/annotated-video";
+import { TryAgain } from "@/components/try-again";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, errorMessage } from "@/lib/api";
@@ -19,6 +20,8 @@ export function Results({ videoId }: { videoId: string }) {
     // A refetch could hand back a new video link and restart playback.
     staleTime: Infinity,
     refetchOnWindowFocus: false,
+    // But every visit asks again: the links expire, and a new analysis changes the results.
+    gcTime: 0,
   });
 
   if (results.isPending) return <p className="text-muted-foreground">Loading your game…</p>;
@@ -32,7 +35,7 @@ export function Results({ videoId }: { videoId: string }) {
   }
 
   const { video_url, overlay_url, plays, status } = results.data;
-  const analyzing = status !== "done";
+  const analyzing = status === "processing";
 
   const jumpTo = (index: number) => {
     setSelected(index);
@@ -44,10 +47,22 @@ export function Results({ videoId }: { videoId: string }) {
 
   return (
     <div className="grid gap-6 lg:grid-cols-[2fr_1fr]">
+      {status === "failed" && (
+        <div className="flex flex-col gap-4 lg:col-span-2">
+          <Alert variant="destructive">
+            <AlertTitle>We couldn&apos;t analyze this game</AlertTitle>
+            <AlertDescription>
+              Your video is saved, so you can try again without uploading it a second time.
+            </AlertDescription>
+          </Alert>
+          <TryAgain videoId={videoId} replace />
+        </div>
+      )}
       <div className="flex flex-col gap-3">
         {video_url ? (
           <AnnotatedVideo
             src={video_url}
+            renewSrc={async () => (await api.getResults(videoId)).video_url}
             // An older API may not send the field at all.
             overlayUrl={overlay_url ?? null}
             videoRef={videoRef}
@@ -72,8 +87,8 @@ export function Results({ videoId }: { videoId: string }) {
         <CardContent>
           {plays.length === 0 ? (
             <p className="text-muted-foreground">
-              Play detection is coming in a later update. For now you can watch the game with
-              each player tracked on the video.
+              Play detection is coming in a later update.
+              {overlay_url && " For now you can watch the game with each player tracked on the video."}
             </p>
           ) : (
             <ol className="flex flex-col gap-1">

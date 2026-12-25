@@ -11,7 +11,7 @@
         "s3:AbortMultipartUpload",
         "s3:ListMultipartUploadParts"
       ],
-      "Resource": "arn:aws:s3:::YOUR-BUCKET/videos/*"
+      "Resource": ["arn:aws:s3:::YOUR-BUCKET/videos/*", "arn:aws:s3:::YOUR-BUCKET/staging/*"]
     }
   ]
 }

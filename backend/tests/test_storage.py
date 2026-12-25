@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 import boto3
 import pytest
 from botocore.client import Config
+from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
@@ -91,3 +92,94 @@ def test_part_urls_need_no_extra_headers():
         assert q["partNumber"] == [str(n)]
         assert q["uploadId"] == [UPLOAD]
         assert q["X-Amz-SignedHeaders"] == ["host"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Content-Type": "application/json"},
+        {"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    ],
+)
+def test_put_url_signs_the_given_headers_and_nothing_else(headers):
+    """The GPU job sends these and no others. A checksum that boto3 slipped into the link would
+    turn its plain PUT into a 403."""
+    url = urlsplit(storage.presigned_put("staging/job-1/overlay.json", headers, expires=86400))
+    q = parse_qs(url.query)
+
+    assert url.path == "/test-bucket/staging/job-1/overlay.json"
+    assert q["X-Amz-SignedHeaders"] == [";".join(sorted(["host", *(h.lower() for h in headers)]))]
+    assert q["X-Amz-Expires"] == ["86400"]
+    assert set(q) == {
+        "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date",
+        "X-Amz-Expires", "X-Amz-SignedHeaders", "X-Amz-Signature",
+    }
+
+
+def test_object_exists(stubbed):
+    stubbed.add_response(
+        "get_object",
+        {"Body": StreamingBody(BytesIO(b"v"), 1)},
+        {"Bucket": "test-bucket", "Key": KEY, "Range": "bytes=0-0"},
+    )
+    assert storage.object_exists(KEY)
+
+
+@pytest.mark.parametrize(("code", "status"), [("NoSuchKey", 404), ("AccessDenied", 403)])
+def test_missing_object_with_and_without_permission_to_list(stubbed, code, status):
+    stubbed.add_client_error("get_object", code, http_status_code=status)
+    assert not storage.object_exists(KEY)
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("InvalidAccessKeyId", 403), ("SignatureDoesNotMatch", 403), ("InternalError", 500)],
+)
+def test_storage_trouble_is_not_a_missing_object(stubbed, code, status):
+    stubbed.add_client_error("get_object", code, http_status_code=status)
+    with pytest.raises(ClientError, match=code):
+        storage.object_exists(KEY)
+
+
+def test_copy_keeps_the_stored_headers(stubbed):
+    source, target = "staging/job-1/overlay.json", "videos/abc/overlay/v1/overlay.json"
+    stubbed.add_response(
+        "copy_object",
+        {},
+        {
+            "Bucket": "test-bucket",
+            "Key": target,
+            "CopySource": {"Bucket": "test-bucket", "Key": source},
+            "MetadataDirective": "COPY",
+        },
+    )
+    storage.copy_object(source, target)
+
+
+def test_delete_sends_at_most_1000_keys_at_a_time(stubbed):
+    keys = [f"videos/abc/{n}" for n in range(2001)]
+    for batch in (keys[:1000], keys[1000:2000], keys[2000:]):
+        stubbed.add_response(
+            "delete_objects",
+            {},
+            {
+                "Bucket": "test-bucket",
+                "Delete": {"Objects": [{"Key": k} for k in batch], "Quiet": True},
+            },
+        )
+    storage.delete_objects(keys)
+
+
+def test_delete_raises_if_one_key_could_not_be_deleted(stubbed):
+    """S3 reports it inside a 200, which boto3 treats as success."""
+    stubbed.add_response(
+        "delete_objects",
+        {"Errors": [{"Key": KEY, "Code": "AccessDenied", "Message": "Access Denied"}]},
+    )
+    with pytest.raises(ClientError, match="AccessDenied"):
+        storage.delete_objects(["videos/abc/gone", KEY])
+
+
+def test_deleting_no_keys_sends_no_request(stubbed):
+    storage.delete_objects([])  # S3 rejects an empty list

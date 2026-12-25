@@ -10,8 +10,9 @@ role votes, provenance); this keeps only what drawing needs:
      "t":      [timestamp_s per frame, ascending, rounded to ms],
      "boxes":  [per frame: [[track_id, x1, y1, x2, y2, observed (1|0)], ...]]}
 
-Coordinates are integer source-video pixels. Timestamps are tracks.json's
-``timestamp_s`` (origin: the first decoded frame). The contract is fixed: the
+Coordinates are integer source-video pixels, with the picture upright as the browser
+shows it (see tracking/decode.py). Timestamps are tracks.json's ``timestamp_s``: the
+film's own times, which ``video.currentTime`` counts too. The contract is fixed: the
 frontend parses exactly this, so change it only together with lib/overlay.ts.
 
 Upload the encoded bytes gzip-compressed with ``Content-Encoding: gzip`` and
@@ -62,16 +63,19 @@ class _Collector:
         self.video = video
         self.roles = {info.track_id: info.role for info in track_info}
         self.t: list[float] = []
+        self.spans: dict[int, list[float]] = {}  # track_id -> times of its first and last box
         self.previous = -1.0
 
     def add(self, frame: FrameTracks) -> list[list[int]]:
         if frame.timestamp_s <= self.previous:
             raise ValueError("Frame timestamps must increase strictly")
         self.previous = frame.timestamp_s
-        self.t.append(_round_time(frame.timestamp_s))
+        t = _round_time(frame.timestamp_s)
+        self.t.append(t)
         for track in frame.tracks:
             # Schema 1.0 boxes have no role and no track_info: those tracks are unknown.
             self.roles.setdefault(track.track_id, track.role or UNKNOWN_ROLE)
+            self.spans.setdefault(track.track_id, [t, t])[1] = t
         return frame_boxes(frame, self.video.width, self.video.height)
 
     def head(self) -> dict:
@@ -86,6 +90,12 @@ class _Collector:
                 str(track_id): {"role": self.roles[track_id]} for track_id in sorted(self.roles)
             },
         }
+
+    def track_spans(self) -> list[dict]:
+        return [
+            {"track_id": track_id, "role": self.roles[track_id], "start_s": start, "end_s": end}
+            for track_id, (start, end) in sorted(self.spans.items())
+        ]
 
 
 def build_overlay(artifact: TracksArtifact) -> dict:
@@ -134,7 +144,9 @@ def write_overlay(tracks_path: Path, output_path: Path, *, compress: bool = True
 
     The result is byte-identical to ``encode_overlay(build_overlay(artifact))``, but
     only the compact per-frame rows are held in memory, not the whole artifact.
-    Returns frame/box counts and the raw and written sizes in bytes.
+    Returns frame/box counts, the raw and written sizes in bytes, the seconds from the first
+    frame to the last (``span_s``) and ``track_spans``: each track's role and the times of its
+    first and last box. They are collected here because tracks.json is too big to read twice.
     """
     video, track_info, frames = _iter_tracks_file(tracks_path)
     collector = _Collector(video, track_info)
@@ -164,6 +176,8 @@ def write_overlay(tracks_path: Path, output_path: Path, *, compress: bool = True
         "frames": len(collector.t),
         "boxes": box_count,
         "tracks": len(collector.roles),
+        "track_spans": collector.track_spans(),
+        "span_s": collector.t[-1] - collector.t[0] if collector.t else 0.0,
         "raw_bytes": raw_bytes,
         "written_bytes": output_path.stat().st_size,
         "gzip": compress,

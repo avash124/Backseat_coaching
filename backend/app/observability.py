@@ -2,30 +2,35 @@
 
 The app stores minors' game footage and their coaches' accounts, so events carry
 as little as possible: no default PII (no IPs, cookies, query strings or user
-fields), no request bodies, no local variables in stack frames. Emails and
-presigned-URL credentials that still turn up in a message or breadcrumb are
-replaced before the event leaves the process.
+fields), no request bodies, no local variables in stack frames. Emails,
+presigned-URL credentials and database rows that still turn up in a message or
+breadcrumb are replaced before the event leaves the process.
 
 SENTRY_DSN is read from the process environment, not from .env, so local runs stay
 off. The SDK itself reads SENTRY_ENVIRONMENT (default "production") and
 SENTRY_RELEASE.
 """
 
+import logging
 import os
 import re
 from typing import Any
 
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # A presigned S3 link is a credential until it expires: its query string holds the signature.
 _AMZ_SECRET = re.compile(
     r"(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s\"']+", re.IGNORECASE
 )
+# Postgres quotes the row it refused, and a file name can name a player.
+_ROW = re.compile(r"DETAIL:.*?(?=\n\[SQL|\Z)", re.DOTALL)
 
 
 def _scrub(value: Any) -> Any:
     if isinstance(value, str):
+        value = _ROW.sub("DETAIL: [Filtered]", value)
         return _AMZ_SECRET.sub(r"\1[Filtered]", _EMAIL.sub("[email]", value))
     if isinstance(value, dict):
         return {_scrub(k): _scrub(v) for k, v in value.items()}
@@ -48,8 +53,7 @@ def init_sentry() -> None:
         return
     sentry_sdk.init(
         dsn=dsn,
-        # data_collection replaces send_default_pii (deprecated in sentry-sdk 2.75). Any
-        # field left out here defaults to collecting, so every category is listed.
+        # Any field left out here defaults to collecting, so every category is listed.
         data_collection={
             "user_info": False,  # no IP address, no user fields
             "cookies": {"mode": "off"},
@@ -65,6 +69,10 @@ def init_sentry() -> None:
             "stack_frame_variables": False,
         },
         max_request_body_size="never",
+        # Errors only: with no traces_sample_rate, the SDK sends no performance data.
         before_send=_before_send,
-        before_send_transaction=_before_send,
+        # A failed job is only ever logged, and the SDK doesn't report logged errors by itself.
+        # Keep level=None: otherwise it also sends plain log lines, and those skip before_send,
+        # so nothing would scrub them.
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
     )

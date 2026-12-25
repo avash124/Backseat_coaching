@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { FileVideo, Upload } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -23,11 +23,17 @@ import {
 
 export function Uploader() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [file, setFile] = useState<File | null>(null);
   const [sentBytes, setSentBytes] = useState(0);
   const [resuming, setResuming] = useState(false);
   const [dragging, setDragging] = useState(false);
   const handle = useRef<UploadHandle | null>(null);
+
+  // The coach may have gone to "My games" meanwhile, where the upload is still shown as it was.
+  const refreshGames = () => {
+    queryClient.invalidateQueries({ queryKey: ["videos"] });
+  };
 
   const upload = useMutation({
     mutationFn: (file: File) => {
@@ -35,15 +41,22 @@ export function Uploader() {
       handle.current = h;
       return h.result;
     },
-    onSuccess: ({ jobId }) => router.push(`/jobs/${jobId}`),
+    networkMode: "always", // when offline, say so instead of uploading later, unseen
+    onSettled: refreshGames,
   });
+  // Opens the job from here because an onSuccess given to mutate() is skipped once the coach has
+  // left the page. One given to useMutation isn't, and would pull them away from what they do now.
+  const start = (file: File) =>
+    upload.mutate(file, { onSuccess: ({ jobId }) => router.push(`/jobs/${jobId}`) });
 
   const cancel = useMutation({
     mutationFn: () => handle.current?.cancel() ?? Promise.resolve(),
+    networkMode: "always", // when offline, stop now instead of once the connection is back
     onSettled: () => {
       handle.current = null;
       upload.reset();
       setFile(null);
+      refreshGames();
     },
   });
 
@@ -63,7 +76,7 @@ export function Uploader() {
     setSentBytes(0);
     setResuming(localStorage.getItem(storageKey(chosen)) !== null);
     cancel.reset();
-    upload.mutate(chosen);
+    start(chosen);
   };
 
   const reset = () => {
@@ -174,7 +187,7 @@ export function Uploader() {
               Cancel upload
             </Button>
           )}
-          {failed && canRetry && <Button onClick={() => upload.mutate(file)}>Try again</Button>}
+          {failed && canRetry && <Button onClick={() => start(file)}>Try again</Button>}
           {failed && (
             <Button variant="outline" onClick={reset}>
               Choose a different video
