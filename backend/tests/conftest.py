@@ -13,25 +13,34 @@ from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy.engine import make_url
 
+from app.config import Settings, get_settings
+
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg://nextup:nextup@localhost:5432/nextup_test"
 )
 if not (make_url(TEST_DATABASE_URL).database or "").endswith("_test"):
     raise RuntimeError("TEST_DATABASE_URL must name a database ending in _test")
 
-# Settings are read once, on the first import of app.*, so this has to run before those
-# imports. Real env vars beat backend/.env, so the developer's database is never used.
+# The settings are read when app.db is imported, so this has to run before the imports below. Every
+# setting starts from its default: neither backend/.env nor the shell may decide what is tested.
+Settings.model_config["env_file"] = None
+for name in (
+    *Settings.model_fields,
+    "RAILWAY_ENVIRONMENT_NAME",
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "SENTRY_DSN",
+):
+    os.environ.pop(name.upper(), None)
 os.environ.update(
     DATABASE_URL=TEST_DATABASE_URL,
     S3_ENDPOINT_URL="http://s3.test",
     S3_ACCESS_KEY="test",
     S3_SECRET_KEY="test",
     S3_BUCKET="test-bucket",
-    S3_PUBLIC_URL="",
     API_PUBLIC_URL="https://api.test",
     WEBHOOK_SECRET="test-webhook-secret",
 )
-os.environ.pop("SENTRY_DSN", None)
 
 import modal
 import pytest
@@ -44,7 +53,6 @@ from sqlalchemy import text
 
 from app import launcher, storage
 from app.auth import current_user_id
-from app.config import get_settings
 from app.db import Base, SessionLocal, engine
 from app.main import app
 

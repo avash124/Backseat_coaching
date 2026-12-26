@@ -1,8 +1,9 @@
 """POST /webhooks/modal: the GPU job reports that it has finished.
 
 There is no signed-in user here. The job signs the raw body with a shared secret
-(HMAC-SHA256, header X-Nextup-Signature: sha256=<hex>), and nothing in the body is read
-before that signature has been checked.
+(HMAC-SHA256, header X-Nextup-Signature: sha256=<hex>), and nothing in the body is parsed
+before that signature has been checked. For that the whole body has to be in memory, so the
+address that the job was given has a key in it, and without the key nothing is read at all.
 """
 
 import hashlib
@@ -18,12 +19,14 @@ from app.db import get_db
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
-# A full game's outcome is a few hundred KB.
+# An outcome has about 7 KB per minute of film, so a long game's is 1 or 2 MB.
 MAX_BODY_BYTES = 10 * 1024 * 1024
 
 
-async def _raw_body(request: Request) -> bytes:
+async def _raw_body(request: Request, key: str = "") -> bytes:
     """The body exactly as sent. Counts what arrives: Content-Length can be missing or wrong."""
+    if not hmac.compare_digest(get_settings().webhook_key.encode(), key.encode()):
+        raise HTTPException(status_code=401, detail="Bad signature")
     body = bytearray()
     async for chunk in request.stream():
         body += chunk

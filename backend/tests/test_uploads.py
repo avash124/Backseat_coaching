@@ -93,7 +93,7 @@ def test_happy_path_from_upload_to_overlay(client, s3, gpu, finish, small_parts,
     if route == "webhook":
         body = json.dumps(outcome).encode()
         signature = gpu_job.sign(body, settings.webhook_secret)
-        path = urlsplit(request["callback_url"]).path
+        path = request["callback_url"].removeprefix(settings.api_public_url)
         resp = client.post(path, content=body, headers={gpu_job.SIGNATURE_HEADER: signature})
         assert resp.status_code == 204, resp.text
     else:

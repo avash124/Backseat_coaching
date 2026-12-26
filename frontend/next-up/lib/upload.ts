@@ -22,6 +22,8 @@ export interface UploadDeps {
   >;
   putPart: PutPart;
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  /** Who is uploading; undefined when sign-in is off. */
+  userId?: string;
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -38,9 +40,13 @@ export interface UploadHandle {
   cancel(): Promise<void>;
 }
 
-/** Identifies a file across page reloads, so an interrupted upload can resume. */
-export function storageKey(file: File): string {
-  return `nextup:upload:${file.name}:${file.size}:${file.lastModified}`;
+/**
+ * Identifies a file across page reloads, so an interrupted upload can resume. Each person has their
+ * own: with the same file, a second one at this computer starts a new upload and leaves the first alone.
+ */
+export function storageKey(file: File, userId?: string): string {
+  const owner = userId ? `${userId}:` : "";
+  return `nextup:upload:${owner}${file.name}:${file.size}:${file.lastModified}`;
 }
 
 /** Byte range [start, end) of a 1-based part. The last part may be short. */
@@ -107,7 +113,7 @@ export function startUpload(
     cancel: async () => {
       controller.abort();
       await result.catch(() => {}); // settle first, so the video id is saved if one was issued
-      const key = storageKey(file);
+      const key = storageKey(file, deps.userId);
       const videoId = deps.storage.getItem(key);
       if (videoId) {
         deps.storage.removeItem(key);
@@ -124,7 +130,7 @@ async function run(
   onProgress: (uploadedBytes: number) => void,
 ): Promise<UploadResult> {
   const { api, storage } = deps;
-  const key = storageKey(file);
+  const key = storageKey(file, deps.userId);
 
   let videoId = storage.getItem(key);
   let status: UploadStatus | undefined;
@@ -152,6 +158,8 @@ async function run(
     }
   }
   if (!videoId || !status) {
+    // Stopped meanwhile, maybe because somebody else signed in: it would be created in their name.
+    signal.throwIfAborted();
     const session = await api.createUpload({
       filename: file.name,
       content_type: contentType(file),
@@ -209,6 +217,7 @@ async function uploadParts(
   let fetching: Promise<unknown> | undefined;
   const linkFor = async (n: number): Promise<string> => {
     for (;;) {
+      signal.throwIfAborted();
       const link = links.get(n);
       links.delete(n);
       if (link && Date.now() - link.fetchedAt < LINK_MAX_AGE_MS) return link.url;

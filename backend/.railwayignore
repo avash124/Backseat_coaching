@@ -5,10 +5,12 @@
 /*
 !/Dockerfile
 !/.dockerignore
-!/pyproject.toml
+!/requirements.lock
 !/alembic.ini
 !/alembic/
 !/app/
+# The deploy job writes this one. .gitignore has it, and `railway up` follows that file too.
+!/app/COMMIT
 
 # Re-exclude generated and secret files inside the allowed directories.
 **/__pycache__/

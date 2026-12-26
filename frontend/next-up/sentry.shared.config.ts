@@ -4,9 +4,10 @@
 // Sentry is off unless NEXT_PUBLIC_SENTRY_DSN is set when the app is built. The app
 // holds minors' game footage, so events carry as little as possible: no IP address
 // or user fields, cookies, query strings, bodies or local variables, and no session
-// replay. Emails and presigned-URL credentials that still turn up in a message or
-// breadcrumb are replaced before an event is sent.
-import type { BrowserOptions, Event } from "@sentry/nextjs";
+// replay. What was clicked is left out, because a button's label can name a game, and so a
+// player. Emails and presigned-URL credentials that still turn up in a message or breadcrumb
+// are replaced before an event is sent.
+import type { Breadcrumb, BrowserOptions, Event } from "@sentry/nextjs";
 
 // Read with a literal `process.env.NAME` so Next.js inlines it at build time.
 export const SENTRY_DSN = process.env.NEXT_PUBLIC_SENTRY_DSN;
@@ -61,6 +62,10 @@ export const sharedOptions = {
     mcp: { inputs: false, outputs: false },
     stackFrameVariables: false,
   } satisfies NonNullable<BrowserOptions["dataCollection"]>,
+  beforeBreadcrumb: (crumb: Breadcrumb) => (crumb.category?.startsWith("ui.") ? null : crumb),
   beforeSend: scrubEvent,
-  beforeSendTransaction: scrubEvent,
+  // Tracing is off, so there are no spans now. If somebody turns it on, links end up in them too.
+  beforeSendSpan: ((span) => scrub(span, new Map()) as typeof span) satisfies NonNullable<
+    BrowserOptions["beforeSendSpan"]
+  >,
 };

@@ -22,10 +22,10 @@ def post(s3, settings):
     """What the GPU job sends: no signed-in user, only a signature (a good one by default)."""
     client = TestClient(app, raise_server_exceptions=False)
 
-    def _post(body: bytes, **headers):
+    def _post(body: bytes, key=settings.webhook_key, **headers):
         headers = {SIGNATURE_HEADER: sign(body, settings.webhook_secret), **headers}
         headers = {name: value for name, value in headers.items() if value is not None}
-        return client.post("/webhooks/modal", content=body, headers=headers)
+        return client.post(f"/webhooks/modal?key={key}", content=body, headers=headers)
 
     return _post
 
@@ -91,6 +91,12 @@ def test_a_missing_or_wrong_signature_is_401(post, applied, signature):
     assert applied == []
 
 
+@pytest.mark.parametrize("key", ["", "x", "\u00e9", "0" * 64])
+def test_the_key_is_needed_as_well_as_the_signature(post, applied, key):
+    assert post(BODY, key=key).status_code == 401
+    assert applied == []
+
+
 def test_the_signature_must_match_exactly(post, applied, settings):
     good = sign(BODY, settings.webhook_secret)
     for bad in (good.removeprefix("sha256="), good[:-1], good + "0", good.upper()):
@@ -137,8 +143,10 @@ def test_an_oversized_body_is_413(post, applied):
     assert len(applied) == 1
 
 
-def test_a_body_that_never_ends_is_not_read_to_the_end(applied):
-    """Sent in chunks with no Content-Length, as anyone on the internet can."""
+@pytest.mark.parametrize("known", [True, False])
+def test_a_body_that_never_ends_is_not_read_to_the_end(applied, settings, known):
+    """Sent in chunks with no Content-Length, as anyone on the internet can. Without the key
+    nothing is read, or a hundred strangers with 10 MB each could take the server down."""
     received, answer = 0, []
 
     async def receive():
@@ -153,12 +161,13 @@ def test_a_body_that_never_ends_is_not_read_to_the_end(applied):
     scope = {
         "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
         "path": "/webhooks/modal", "raw_path": b"/webhooks/modal", "root_path": "",
-        "query_string": b"", "headers": [(b"transfer-encoding", b"chunked")],
+        "query_string": b"key=" + (settings.webhook_key if known else "x").encode(),
+        "headers": [(b"transfer-encoding", b"chunked")],
     }  # fmt: skip
     asyncio.run(app(scope, receive, send))
 
-    assert answer[0]["status"] == 413
-    assert received == MAX_BODY_BYTES + 2**20
+    assert answer[0]["status"] == (413 if known else 401)
+    assert received == (MAX_BODY_BYTES + 2**20 if known else 0)
     assert applied == []
 
 

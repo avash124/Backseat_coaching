@@ -11,16 +11,19 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { isNewcomer } from "@/lib/session";
+import { returnPath, signInErrorMessage } from "@/lib/sign-in";
 import { getSupabase } from "@/lib/supabase";
 
 type Mode = "sign-in" | "sign-up";
 
 export function LoginForm() {
-  const { enabled, session } = useAuth();
+  const auth = useAuth();
+  const { enabled, session, lastUserId } = auth;
   const router = useRouter();
   const requested = useSearchParams().get("next");
-  // Only follow same-site paths, never "//other.site" or "/\other.site".
-  const next = requested && /^\/(?![/\\])/.test(requested) ? requested : "/upload";
+  // The way back is for the person who was there, not for the next one at this computer.
+  const next = returnPath(isNewcomer(auth) ? null : requested);
 
   const [mode, setMode] = useState<Mode>("sign-in");
   const [email, setEmail] = useState("");
@@ -41,6 +44,7 @@ export function LoginForm() {
       if (error) throw error;
       return data.session;
     },
+    networkMode: "always", // when offline, say so instead of waiting for the connection
     // With a session, the effect above moves on. Without one, the project
     // wants the email address confirmed first.
     onSuccess: (newSession) => setCheckEmail(!newSession),
@@ -78,7 +82,15 @@ export function LoginForm() {
             : "Use your email address and choose a password."}
         </CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="flex flex-col gap-4">
+        {lastUserId && !session && mode === "sign-in" && !submit.isError && (
+          <Alert>
+            <AlertDescription>
+              You&apos;re signed out. If a video was still uploading, sign in and choose it again:
+              it will continue from where it stopped.
+            </AlertDescription>
+          </Alert>
+        )}
         <form
           className="flex flex-col gap-4"
           onSubmit={(event) => {
@@ -112,11 +124,7 @@ export function LoginForm() {
 
           {submit.isError && (
             <Alert variant="destructive">
-              <AlertDescription>
-                {submit.error.name === "AuthRetryableFetchError"
-                  ? "We couldn't reach the sign-in service. Check your internet connection and try again."
-                  : submit.error.message || "We couldn't sign you in. Please try again."}
-              </AlertDescription>
+              <AlertDescription>{signInErrorMessage(submit.error)}</AlertDescription>
             </Alert>
           )}
           {checkEmail && (

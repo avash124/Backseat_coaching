@@ -5,6 +5,7 @@ import { FileVideo, Upload } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
+import { useAuth } from "@/components/auth";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -24,6 +25,7 @@ import {
 export function Uploader() {
   const router = useRouter();
   const queryClient = useQueryClient();
+  const userId = useAuth().session?.user.id;
   const [file, setFile] = useState<File | null>(null);
   const [sentBytes, setSentBytes] = useState(0);
   const [resuming, setResuming] = useState(false);
@@ -37,7 +39,8 @@ export function Uploader() {
 
   const upload = useMutation({
     mutationFn: (file: File) => {
-      const h = startUpload(file, { api, putPart, sleep, storage: localStorage }, setSentBytes);
+      const deps = { api, putPart, sleep, storage: localStorage, userId };
+      const h = startUpload(file, deps, setSentBytes);
       handle.current = h;
       return h.result;
     },
@@ -74,7 +77,7 @@ export function Uploader() {
     if (!chosen || upload.isPending) return;
     setFile(chosen);
     setSentBytes(0);
-    setResuming(localStorage.getItem(storageKey(chosen)) !== null);
+    setResuming(localStorage.getItem(storageKey(chosen, userId)) !== null);
     cancel.reset();
     start(chosen);
   };

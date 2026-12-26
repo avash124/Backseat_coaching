@@ -1,5 +1,8 @@
-import { API_URL } from "@/lib/config";
-import { getAccessToken } from "@/lib/supabase";
+import { isAuthRetryableFetchError, type Session } from "@supabase/supabase-js";
+
+import { API_URL, AUTH_ENABLED } from "@/lib/config";
+import { signInErrorMessage } from "@/lib/sign-in";
+import { getSession, renewSession } from "@/lib/supabase";
 
 export class ApiError extends Error {
   constructor(
@@ -12,16 +15,24 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  const token = await getAccessToken();
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const send = (session: Session | null) => {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (session) headers["Authorization"] = `Bearer ${session.access_token}`;
+    return fetch(`${API_URL}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  };
 
-  const response = await fetch(`${API_URL}${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const session = await getSession();
+  let response = await send(session);
+  if (response.status === 401 && AUTH_ENABLED) {
+    const renewed = await renewSession();
+    // By now somebody else may have signed in here, and this request isn't theirs.
+    if (renewed && renewed.user.id === session?.user.id) response = await send(renewed);
+  }
 
   if (!response.ok) {
     // FastAPI sends {"detail": "..."}; for request-validation errors detail is
@@ -134,14 +145,14 @@ export const api = {
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.status) {
-      case 401:
-        return "Your session has expired. Please sign in again.";
       case 404:
       case 422: // a malformed id in the address
         return "We couldn't find that game. It may have been removed, or it belongs to a different account.";
     }
+    // Also for a 401: the session has just been renewed, so signing in again wouldn't help.
     return "Something went wrong on our end. Please try again in a moment.";
   }
+  if (isAuthRetryableFetchError(error)) return signInErrorMessage(error);
   return "We couldn't reach the server. Check your internet connection and try again.";
 }
 

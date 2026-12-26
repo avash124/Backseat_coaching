@@ -1,42 +1,45 @@
 "use client";
 
-import type { Session } from "@supabase/supabase-js";
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useState } from "react";
 
 import { AUTH_ENABLED } from "@/lib/config";
+import { type AuthState, withSession } from "@/lib/session";
 import { getSupabase } from "@/lib/supabase";
 
-interface AuthState {
-  /** False when sign-in is turned off (NEXT_PUBLIC_AUTH_ENABLED is not "true"). */
-  enabled: boolean;
-  loading: boolean;
-  session: Session | null;
-}
+const INITIAL_STATE: AuthState = {
+  enabled: AUTH_ENABLED,
+  loading: AUTH_ENABLED,
+  session: null,
+  departures: 0,
+  lastUserId: null,
+};
 
-const AuthContext = createContext<AuthState>({ enabled: false, loading: false, session: null });
+const AuthContext = createContext(INITIAL_STATE);
 
 export function useAuth() {
   return useContext(AuthContext);
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AuthState>({
-    enabled: AUTH_ENABLED,
-    loading: AUTH_ENABLED,
-    session: null,
-  });
+  const [state, setState] = useState(INITIAL_STATE);
 
   useEffect(() => {
     if (!AUTH_ENABLED) return;
     // Fires straight away with the stored session, then on every change.
     const { data } = getSupabase().auth.onAuthStateChange((_event, session) => {
-      setState({ enabled: true, loading: false, session });
+      setState((state) => withSession(state, session));
     });
     return () => data.subscription.unsubscribe();
   }, []);
 
-  return <AuthContext.Provider value={state}>{children}</AuthContext.Provider>;
+  // When somebody leaves, everything below starts anew in the same moment, so that nothing of
+  // theirs stays: no loaded games, no running upload.
+  return (
+    <AuthContext.Provider value={state}>
+      <Fragment key={state.departures}>{children}</Fragment>
+    </AuthContext.Provider>
+  );
 }
 
 /** Sends signed-out visitors to the sign-in page. Does nothing when sign-in is off. */
