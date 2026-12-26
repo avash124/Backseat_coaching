@@ -117,7 +117,7 @@ def test_start_job(db, s3, gpu, video, settings):
                 name: {"url": f"https://s3.test/staging/{job.id}/{name}?put", "headers": headers}
                 for name, headers in launcher.ARTIFACTS.items()
             },
-            "callback_url": "https://api.test/webhooks/modal",
+            "callback_url": f"https://api.test/webhooks/modal?key={settings.webhook_key}",
         }
     ]
     with SessionLocal() as other:
@@ -130,7 +130,7 @@ def test_start_job(db, s3, gpu, video, settings):
 @pytest.mark.parametrize(
     ("public_url", "secret", "callback_url"),
     [
-        ("https://api.test/", "secret", "https://api.test/webhooks/modal"),
+        ("https://api.test/", "secret", "https://api.test/webhooks/modal?key={key}"),
         ("", "secret", None),
         ("https://api.test", "", None),
     ],
@@ -141,7 +141,8 @@ def test_callback_url(
     monkeypatch.setattr(settings, "api_public_url", public_url)
     monkeypatch.setattr(settings, "webhook_secret", secret)
     launcher.start_job(db, video)
-    assert gpu.requests[0]["callback_url"] == callback_url
+    expected = callback_url and callback_url.format(key=settings.webhook_key)
+    assert gpu.requests[0]["callback_url"] == expected
 
 
 def test_created_at_is_not_when_the_transaction_began(db, s3, video):

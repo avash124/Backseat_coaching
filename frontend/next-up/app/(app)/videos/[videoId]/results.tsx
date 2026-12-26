@@ -6,8 +6,9 @@ import { useRef, useState } from "react";
 import { AnnotatedVideo } from "@/components/annotated-video";
 import { TryAgain } from "@/components/try-again";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { api, errorMessage } from "@/lib/api";
+import { ApiError, api, errorMessage } from "@/lib/api";
 import { formatTime, humanize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
@@ -26,11 +27,20 @@ export function Results({ videoId }: { videoId: string }) {
 
   if (results.isPending) return <p className="text-muted-foreground">Loading your game…</p>;
   if (results.isError) {
+    const missing =
+      results.error instanceof ApiError && [404, 422].includes(results.error.status);
     return (
-      <Alert variant="destructive">
-        <AlertTitle>We couldn&apos;t load this game</AlertTitle>
-        <AlertDescription>{errorMessage(results.error)}</AlertDescription>
-      </Alert>
+      <div className="flex flex-col gap-4">
+        <Alert variant="destructive">
+          <AlertTitle>We couldn&apos;t load this game</AlertTitle>
+          <AlertDescription>{errorMessage(results.error)}</AlertDescription>
+        </Alert>
+        {!missing && (
+          <Button className="self-start" onClick={() => results.refetch()}>
+            Try again
+          </Button>
+        )}
+      </div>
     );
   }
 

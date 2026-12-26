@@ -104,7 +104,7 @@ def _request(job: Job, video: Video) -> dict:
     settings = get_settings()
     callback_url = None
     if settings.api_public_url and settings.webhook_secret:
-        callback_url = f"{settings.api_public_url.rstrip('/')}/webhooks/modal"
+        callback_url = f"{settings.api_public_url.rstrip('/')}/webhooks/modal?key={settings.webhook_key}"
     return {
         "job_id": str(job.id),
         "video_id": str(video.id),

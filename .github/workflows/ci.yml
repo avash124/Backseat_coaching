@@ -93,20 +93,33 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
-          version: "0.12.0"
+          version: "0.13.15"
           working-directory: backend
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: requirements.lock
           cache-suffix: api
 
       - name: Create the Python environment
         run: uv venv
 
+      # The command is the one in the lock's header. It keeps every version that still fits, so
+      # it changes the file only after a change to the dependencies in pyproject.toml.
+      - name: Check that requirements.lock matches pyproject.toml
+        run: |
+          uv pip compile pyproject.toml --universal --python-version 3.13 --generate-hashes -o requirements.lock --quiet
+          git diff --exit-code requirements.lock || {
+            echo "::error::requirements.lock doesn't match pyproject.toml. Run the command from its second line in backend/ and commit the result."
+            exit 1
+          }
+
+      # The API's own dependencies are exactly the image's. The test tools come on top.
       - name: Install API and test dependencies
-        run: uv pip install -r pyproject.toml --group dev
+        run: |
+          uv pip install --require-hashes -r requirements.lock
+          uv pip install --group dev --constraint requirements.lock
 
       - name: Lint backend
-        run: uv run --no-sync python -m ruff check app tests tracking
+        run: uv run --no-sync python -m ruff check app tests tracking ../infra
 
       - name: Create the test database
         run: >-
@@ -136,7 +149,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.3.3
         with:
-          version: "0.12.0"
+          version: "0.13.15"
           working-directory: backend
           enable-cache: true
           cache-dependency-glob: pyproject.toml
@@ -151,22 +164,30 @@ jobs:
       - name: Run tracking tests
         run: uv run --no-sync python -m pytest tracking/tests -q
 
-  # Continuous deployment: only for a push to main, and only once all three jobs
-  # above have passed. Order matters: the API (and its migration) first, then the
-  # Modal job it launches, then the frontend that calls the API. Setup and secrets:
-  # the "Deploy" section of docs/ci-cd.md.
-  deploy:
-    name: Deploy to production
-    needs: [frontend, api, tracking]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # Docker isn't needed on a dev machine, so this is where the image is tried before Railway
+  # builds it from the same files. The settings are made up, but they count as "deployed".
+  image:
+    name: API image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    environment: production
-    # One deploy at a time, never cancelled halfway, including a rollback started by
-    # re-running an older run's deploy job.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nextup
+          POSTGRES_PASSWORD: nextup
+          POSTGRES_DB: nextup
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nextup -d nextup"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Get the repository
@@ -174,41 +195,123 @@ jobs:
         with:
           persist-credentials: false
 
-      # Railway builds backend/Dockerfile, runs `alembic upgrade head` before the new
-      # version starts, and moves traffic once /health answers (.railway/railway.ts).
-      # backend/.railwayignore limits the upload to what the image needs.
-      - name: Deploy the API to Railway
+      - name: Build the image
+        run: |
+          printf %s "$GITHUB_SHA" > app/COMMIT
+          docker build --tag nextup-backend .
+
+      # A deployed API insists on an encrypted connection to its database, unless the address says
+      # otherwise. This Postgres has no encryption.
+      - name: Make up production settings
+        run: |
+          cat > "$RUNNER_TEMP/settings" <<'END'
+          RAILWAY_ENVIRONMENT_NAME=production
+          PORT=8080
+          DATABASE_URL=postgresql://nextup:nextup@localhost:5432/nextup?sslmode=disable
+          S3_ENDPOINT_URL=https://s3.example.com
+          S3_ACCESS_KEY=ci-not-a-secret
+          S3_SECRET_KEY=ci-not-a-secret
+          S3_BUCKET=nextup
+          AUTH_ENABLED=true
+          SUPABASE_JWKS_URL=https://supabase.example.com/auth/v1/.well-known/jwks.json
+          FRONTEND_ORIGIN=https://www.example.com
+          API_PUBLIC_URL=https://api.example.com
+          WEBHOOK_SECRET=ci-not-a-secret-but-32-characters-long
+          MODAL_TOKEN_ID=ci-not-a-secret
+          MODAL_TOKEN_SECRET=ci-not-a-secret
+          END
+
+      # Railway's pre-deploy command.
+      - name: Migrate a clean database with the image
+        run: >-
+          docker run --rm --network host --env-file "$RUNNER_TEMP/settings"
+          nextup-backend alembic upgrade head
+
+      - name: Start the image and check that it shows this commit
+        run: |
+          docker run --detach --name api --network host --env-file "$RUNNER_TEMP/settings" nextup-backend
+          answer=$(curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors http://localhost:8080/health) || {
+            docker logs api
+            exit 1
+          }
+          echo "$answer"
+          [[ $answer == *"$GITHUB_SHA"* ]]
+          docker rm --force api
+
+      # The same settings but one, so it can only be this one that stops it.
+      - name: Check that it refuses to start with sign-in off
+        run: |
+          sed 's/^AUTH_ENABLED=true$/AUTH_ENABLED=false/' "$RUNNER_TEMP/settings" > "$RUNNER_TEMP/open"
+          if timeout 60 docker run --rm --network host --env-file "$RUNNER_TEMP/open" nextup-backend > "$RUNNER_TEMP/log" 2>&1; then
+            started=true
+          fi
+          cat "$RUNNER_TEMP/log"
+          [ -z "$started" ] && grep --quiet "AUTH_ENABLED must be true" "$RUNNER_TEMP/log"
+
+  # Continuous deployment: only for a push to main, only once all jobs above have passed, and
+  # only when the repository variable DEPLOY_ENABLED is true. (It has to be a variable of the
+  # repository: those of the "production" environment aren't known yet when `if` is decided.)
+  #
+  # The one being called goes live first: the Modal job, then the API that launches it, then the
+  # website that calls the API. So nobody calls something that isn't there yet, and a failure
+  # stops everything after it. Setup, secrets and variables: "Deploy" in docs/ci-cd.md.
+  deploy:
+    name: Deploy to production
+    needs: [frontend, api, tracking, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    # One deploy at a time, never cancelled halfway. Re-running an older run's deploy job rolls
+    # back, but only if no migration was merged since: the old version doesn't know it, and won't
+    # start. Then it takes a pull request that keeps the migration ("Roll back" in docs/ci-cd.md).
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      API_URL: ${{ vars.API_URL }}
+      SITE_URL: ${{ vars.SITE_URL }}
+      # The API and the website show this, which proves that they are the ones deployed here. The
+      # commit alone wouldn't, when the job is re-run after a setting was changed.
+      DEPLOY_VERSION: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Check that every secret and variable is set
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-        run: >-
-          npx --yes @railway/cli@5.74.0 up backend --path-as-root
-          --service api --ci --message "$GITHUB_SHA"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
-        with:
-          version: "0.12.0"
-          working-directory: backend
-          enable-cache: true
-          cache-dependency-glob: pyproject.toml
-          cache-suffix: deploy
-
-      - name: Create the Python environment
-        working-directory: backend
-        run: uv venv
-
-      # Base dependencies include the Modal client. The job's image (PyTorch, CUDA)
-      # is built on Modal, not here.
-      - name: Install the Modal client
-        working-directory: backend
-        run: uv pip install -r pyproject.toml
-
-      - name: Deploy the tracking job to Modal
-        working-directory: backend
-        env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: uv run --no-sync modal deploy -m tracking.remote.job --env main
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: |
+          problems=()
+          for name in API_URL SITE_URL; do
+            [[ ${!name} =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] ||
+              problems+=("variable $name (an address like https://www.example.com, without a path)")
+          done
+          for name in RAILWAY_TOKEN MODAL_TOKEN_ID MODAL_TOKEN_SECRET VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID; do
+            [ -n "${!name}" ] || problems+=("secret $name")
+          done
+          # Error tracking is optional, but its token is useless without the other two.
+          if [ -n "$SENTRY_AUTH_TOKEN" ]; then
+            for name in SENTRY_ORG SENTRY_PROJECT; do
+              [ -n "${!name}" ] || problems+=("variable $name")
+            done
+          fi
+          if [ ${#problems[@]} -gt 0 ]; then
+            printf -v list ', %s' "${problems[@]}"
+            echo "::error::Missing or wrong in this repository's settings, under Secrets and variables > Actions: ${list:2}. docs/ci-cd.md says where each one comes from."
+            exit 1
+          fi
+
+      - name: Get the repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -218,32 +321,111 @@ jobs:
           cache-dependency-path: frontend/next-up/package-lock.json
 
       - name: Install the Vercel CLI
-        run: npm install --global vercel@65.15.0
+        run: npm install --global vercel@68.10.0
 
-      # These run from the repository root: the Vercel project's Root Directory
-      # setting (frontend/next-up) points the CLI at the app.
+      # The website is built before anything goes live, because the build refuses unsafe settings
+      # (frontend/next-up/lib/deployment.ts). It goes live at the end. Vercel's commands run from
+      # the repository root: the project's Root Directory setting (frontend/next-up) points them
+      # at the app.
       - name: Fetch the Vercel project settings and production variables
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+        run: vercel pull --yes --environment=production
 
-      # The build runs here, so a broken build stops before anything goes live. With
-      # SENTRY_AUTH_TOKEN set, it also uploads source maps (frontend/next-up/next.config.ts).
-      - name: Build the frontend
+      # Before anything goes live. With another API's address, the site would send that one the
+      # coaches' sign-ins. And whoever has an account can use the site and its GPUs.
+      # `vercel pull` has written the website's settings to this file, with "[SENSITIVE]" for those that
+      # Vercel doesn't show to anybody. The key isn't a secret (every visitor's browser gets it), but
+      # this log is no place for it either.
+      - name: Check the website's API address, and that strangers can't make themselves an account
+        run: |
+          variable() { sed -n "s/^$1=\"\(.*\)\"\$/\1/p" .vercel/.env.production.local || true; }
+          api=$(variable NEXT_PUBLIC_API_URL)
+          if [[ ${api%/} != "${API_URL%/}" ]]; then
+            echo "::error::NEXT_PUBLIC_API_URL in the Vercel project's production variables isn't the same address as this repository's variable API_URL, or is of the type Secret there. Then delete it and add it again as Config."
+            exit 1
+          fi
+          supabase=$(variable NEXT_PUBLIC_SUPABASE_URL)
+          key=$(variable NEXT_PUBLIC_SUPABASE_ANON_KEY)
+          if [[ $supabase != https://* || -z $key || $key == "[SENSITIVE]" ]]; then
+            echo "::error::Can't check whether strangers can sign up: NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY is missing in the Vercel project's production variables, or is of the type Secret there. Then delete it and add it again as Config: every visitor's browser gets it anyway."
+            exit 1
+          fi
+          echo "::add-mask::$key"
+          python3 infra/check_live.py --supabase "$supabase" --supabase-key "$key"
+
+      # Without VERCEL_TOKEN: the build doesn't need it, and it runs the code of every npm package.
+      # With SENTRY_AUTH_TOKEN set, it also uploads source maps (frontend/next-up/next.config.ts).
+      - name: Build the website
         env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: ${{ vars.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
-        run: vercel build --prod --token="$VERCEL_TOKEN"
+        run: vercel build --prod
 
-      - name: Deploy the frontend to Vercel
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.15"
+          working-directory: backend
+          enable-cache: true
+          cache-dependency-glob: requirements.lock
+          cache-suffix: deploy
+
+      # The API's dependencies include the Modal client. The job's own image (PyTorch, CUDA)
+      # is built on Modal, not here.
+      - name: Install the Modal client
+        working-directory: backend
+        run: |
+          uv venv
+          uv pip install --require-hashes -r requirements.lock
+
+      # Without them every job would fail, and only after the coach has waited for the upload.
+      - name: Check that the tracker's weights are on Modal
+        working-directory: backend
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          weights=$(uv run --no-sync python -c "from tracking.remote.job import promoted_weights_name as name; print(name())")
+          files=$(uv run --no-sync modal volume ls nextup-weights --env main)
+          grep --quiet --line-regexp --fixed-strings "$weights" <<< "$files" || {
+            echo "::error::Modal's volume nextup-weights has no $weights. Upload it from backend/: modal volume put nextup-weights <the weights file> /$weights --env main"
+            exit 1
+          }
+
+      - name: Deploy the tracking job to Modal
+        working-directory: backend
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: uv run --no-sync modal deploy -m tracking.remote.job --env main
+
+      # Railway builds backend/Dockerfile, runs `alembic upgrade head` before the new version
+      # starts, and moves traffic once /health answers (.railway/railway.ts).
+      # backend/.railwayignore limits the upload to what the image needs.
+      #
+      # `railway up` only waits for the build, and can fail although the deploy works, so it doesn't
+      # decide. The next step does: /health has to show this version, which comes from app/COMMIT.
+      - name: Deploy the API to Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          printf %s "$DEPLOY_VERSION" > backend/app/COMMIT
+          npx --yes @railway/cli@5.91.2 up backend --path-as-root --service api --ci --message "$GITHUB_SHA" ||
+            echo "::warning::railway up reports a failure. If the next step fails too, the reason is above, or in the deploy's logs in Railway's dashboard (settings that the API refuses are only there)."
+
+      - name: Check that the new version of the API is live
+        run: python3 infra/check_live.py --api "$API_URL" --commit "$DEPLOY_VERSION" --wait 600
+
+      - name: Deploy the website to Vercel
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-        run: vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
+        run: vercel deploy --prebuilt --prod
+
+      - name: Check the live site from outside
+        run: python3 infra/check_live.py --api "$API_URL" --site "$SITE_URL" --commit "$DEPLOY_VERSION" --wait 120

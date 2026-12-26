@@ -2,19 +2,19 @@
 #   API (default):  uvicorn on $PORT, or 8000 when PORT is unset
 #   Migrations:     alembic upgrade head (Railway's pre-deploy command, see .railway/railway.ts)
 # Build from backend/:  docker build -t nextup-backend .
-FROM python:3.13.15-slim-trixie
+FROM python:3.13.18-slim-trixie
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.0 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /bin/
 
 ENV PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1
 
 WORKDIR /app
 
-# Base [project] dependencies only (they include the Modal client and sentry-sdk):
-# no dev, cv or eval groups, so no PyTorch or OpenCV.
-COPY pyproject.toml ./
-RUN uv pip install --system --no-cache -r pyproject.toml
+# Only the base dependencies from pyproject.toml, so no PyTorch or OpenCV. The lock has the exact
+# versions that the API's tests ran with in CI, and hashes, so nothing else can get in.
+COPY requirements.lock ./
+RUN uv pip install --system --no-cache --require-hashes -r requirements.lock
 
 COPY alembic.ini ./
 COPY alembic ./alembic

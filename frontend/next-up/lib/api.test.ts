@@ -1,3 +1,4 @@
+import { AuthRetryableFetchError, type Session } from "@supabase/supabase-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -7,9 +8,9 @@ import {
   reprocessErrorMessage,
   uploadErrorMessage,
 } from "@/lib/api";
-import { getAccessToken } from "@/lib/supabase";
+import { getSession } from "@/lib/supabase";
 
-vi.mock("@/lib/supabase", () => ({ getAccessToken: vi.fn(async () => null) }));
+vi.mock("@/lib/supabase", () => ({ getSession: vi.fn(async () => null) }));
 
 function respond(status: number, body?: unknown) {
   const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async () =>
@@ -44,7 +45,7 @@ describe("api requests", () => {
   });
 
   it("attaches the access token when there is one", async () => {
-    vi.mocked(getAccessToken).mockResolvedValueOnce("token-123");
+    vi.mocked(getSession).mockResolvedValueOnce({ access_token: "token-123" } as Session);
     const fetchMock = respond(200, { id: "j", video_id: "v", status: "queued", pipeline_version: "0", error: null, can_retry: false });
 
     await api.getJob("j");
@@ -136,7 +137,7 @@ describe("uploadErrorMessage", () => {
     [415, "MP4 or MOV"],
     [422, "playable video"],
     [409, "Try again"],
-    [401, "sign in again"],
+    [401, "on our end"], // the session has been renewed by then
     [500, "on our end"],
   ])("explains a %i in plain language", (status, text) => {
     expect(uploadErrorMessage(new ApiError(status, "detail"))).toContain(text);
@@ -151,7 +152,7 @@ describe("errorMessage", () => {
   it.each([
     [404, "couldn't find that game"],
     [422, "couldn't find that game"],
-    [401, "sign in again"],
+    [401, "on our end"], // the session has been renewed by then
     [503, "on our end"],
   ])("explains a %i when loading a game", (status, text) => {
     expect(errorMessage(new ApiError(status, "detail"))).toContain(text);
@@ -159,5 +160,10 @@ describe("errorMessage", () => {
 
   it("explains a network failure", () => {
     expect(errorMessage(new TypeError("Failed to fetch"))).toContain("internet connection");
+  });
+
+  it("doesn't blame the coach's connection when it is Supabase that is away", () => {
+    const outage = new AuthRetryableFetchError("Service Unavailable", 503);
+    expect(errorMessage(outage)).toContain("sign-in service isn't working");
   });
 });

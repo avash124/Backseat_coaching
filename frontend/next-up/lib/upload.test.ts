@@ -48,6 +48,7 @@ function setup(opts: {
   partSize: number;
   uploaded?: UploadedPart[];
   storage?: Record<string, string>;
+  userId?: string;
   putPart?: PutPart;
 }) {
   const partCount = Math.ceil(opts.size / opts.partSize);
@@ -87,7 +88,7 @@ function setup(opts: {
   const storage = memoryStorage(opts.storage);
   const progress: number[] = [];
 
-  const deps: UploadDeps = { api, putPart, storage, sleep };
+  const deps: UploadDeps = { api, putPart, storage, sleep, userId: opts.userId };
   return { api, putPart, sleep, storage, sent, progress, deps, onProgress: (b: number) => progress.push(b) };
 }
 
@@ -158,6 +159,7 @@ describe("helpers", () => {
 
   it("keys a file on name, size and last-modified time", () => {
     expect(storageKey(makeFile(10))).toBe("nextup:upload:game.mp4:10:1700000000000");
+    expect(storageKey(makeFile(10), "ann")).toBe("nextup:upload:ann:game.mp4:10:1700000000000");
   });
 });
 
@@ -233,6 +235,60 @@ describe("startUpload", () => {
     expect(result.videoId).toBe("video-new");
     expect(t.api.createUpload).toHaveBeenCalledOnce();
     expect(t.sent).toHaveLength(3);
+  });
+
+  it("leaves the unfinished upload of another person at this computer alone", async () => {
+    const file = makeFile(250);
+    const anns = { [storageKey(file, "ann")]: "video-of-ann" };
+    const t = setup({ size: 250, partSize: 100, storage: anns, userId: "ben" });
+
+    const result = await startUpload(file, t.deps, t.onProgress).result;
+
+    expect(result.videoId).toBe("video-new");
+    expect(t.api.getUploadStatus).not.toHaveBeenCalled();
+    expect(Object.fromEntries(t.storage.map)).toEqual(anns); // so that Ann can still resume hers
+  });
+
+  it("discards only the upload of the person who cancels", async () => {
+    const file = makeFile(250);
+    const storage = {
+      [storageKey(file, "ann")]: "video-of-ann",
+      [storageKey(file, "ben")]: "video-of-ben",
+    };
+    const t = setup({ size: 250, partSize: 100, storage, userId: "ben" });
+    const handle = startUpload(file, t.deps, t.onProgress);
+
+    handle.result.catch(() => {});
+    await handle.cancel();
+
+    expect(t.api.cancelUpload.mock.calls).toEqual([["video-of-ben"]]);
+    expect([...t.storage.map.values()]).toEqual(["video-of-ann"]);
+  });
+
+  it("creates no upload once it has been stopped", async () => {
+    const file = makeFile(250);
+    const t = setup({ size: 250, partSize: 100, storage: { [storageKey(file)]: "video-old" } });
+    t.api.getUploadStatus.mockRejectedValueOnce(new ApiError(404, "Not found"));
+
+    const handle = startUpload(file, t.deps, t.onProgress);
+    handle.stop(); // while the server is looking for the old one
+
+    await expect(handle.result).rejects.toSatisfy(isAbort);
+    expect(t.api.createUpload).not.toHaveBeenCalled();
+  });
+
+  it("asks for no more links once it has been stopped", async () => {
+    const t = setup({ size: 1000, partSize: 100 });
+    t.api.getPartUrls.mockImplementation(async () => {
+      handle.stop(); // while all the workers wait for these links
+      throw new Error("Somebody else signed in");
+    });
+
+    const handle = startUpload(makeFile(1000), t.deps, t.onProgress);
+
+    await expect(handle.result).rejects.toSatisfy(isAbort);
+    await new Promise((resolve) => setTimeout(resolve, 0)); // the other workers
+    expect(t.api.getPartUrls).toHaveBeenCalledTimes(1);
   });
 
   it("picks up the job when an earlier confirm got through but its answer was lost", async () => {
