@@ -202,6 +202,85 @@ def label_quality(manifest: dict) -> str:
     return "public"
 
 
+def training_groups(manifest: dict) -> set[str]:
+    """Validation influences model selection. A reserved test split does not."""
+    groups = manifest.get("groups") or {}
+    return set(groups.get("train", ())) | set(groups.get("val", ()))
+
+
+# Start weights that learned from public human labels and never saw our film. The registry can't
+# say it: the COCO weights aren't in it, and players-v1's record is older than label_quality and
+# points at a dataset that isn't in git.
+PUBLIC_WEIGHTS = {
+    "646f8bc3fe0a656803d95c294f7852321748cb29d13466a1af8862e2db384a1b": "yolo26s.pt (COCO)",
+    "8ea31d1eb37d91090974a61fa651d58ab91591e31addb2d5acd028d4764ad5e2": "players-v1 (E-BARD)",
+}
+UNKNOWN_GROUPS = "unknown"  # stands among the training groups, so a later run inherits it
+
+
+def run_label_quality(dataset: str | None, start_weights: dict | None) -> str:
+    """The worse of a run's own labels and those its start weights learned from, given the
+    `dataset.label_quality` and `start_weights` the run recorded."""
+    start = start_weights or {}
+    qualities = [dataset or "unknown"]
+    if not str(start.get("model")).endswith((".yaml", ".yml")):  # those start untrained
+        public = start.get("sha256") in PUBLIC_WEIGHTS
+        qualities.append(start.get("label_quality") or ("public" if public else "unknown"))
+    return worst_label_quality(qualities)
+
+
+def checkpoint_history(weights: Path) -> tuple[set[str], str | None]:
+    """The groups a checkpoint learned from and its worst label quality.
+
+    They come from the records of its run, if they are beside it, and from the registry, which
+    knows a renamed copy by its sha256. UNKNOWN_GROUPS is among the groups if nobody recorded
+    them. The quality is None for a .yaml: that is a network that has learned nothing.
+    """
+    from tracking import registry  # imports this module
+
+    weights = Path(weights).resolve()
+    if weights.suffix in (".yaml", ".yml"):
+        return set(), None
+    if not weights.is_file():
+        return {UNKNOWN_GROUPS}, "unknown"
+    sha256 = file_sha256(weights)
+    groups = set()
+    qualities = ["public"] if sha256 in PUBLIC_WEIGHTS else []
+    if weights.name in {"best.pt", "last.pt"}:
+        folder = weights.parent
+        run = folder.parent if folder.name == "weights" else folder
+        if (run / MANIFEST_NAME).is_file():
+            groups |= training_groups(read_manifest(run))
+        for path in (run / "resolved_config.json", folder / "weights_manifest.json"):
+            if path.is_file():
+                record = json.loads(path.read_text(encoding="utf-8"))
+                dataset = record.get("dataset", {})
+                groups.update(dataset.get("training_groups", ()))
+                qualities.append(run_label_quality(dataset.get("label_quality"),
+                                                   record.get("start_weights")))
+    if registry.REGISTRY_PATH.is_file():  # a Modal worker has none
+        for record in registry.load_registry(registry.REGISTRY_PATH).models:
+            if record.sha256 != sha256:
+                continue
+            groups.update(record.training_groups)
+            manifest = {}
+            if record.dataset_manifest:
+                path = registry.BACKEND_ROOT / Path(record.dataset_manifest).expanduser()
+                if path.is_file():
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+            groups |= training_groups(manifest)
+            if record.label_quality or manifest:
+                qualities.append(record.label_quality or label_quality(manifest))
+    quality = worst_label_quality(qualities)
+    if not groups and quality != "public":
+        groups = {UNKNOWN_GROUPS}
+    return groups, quality
+
+
+def checkpoint_groups(weights: Path) -> set[str]:
+    return checkpoint_history(weights)[0]
+
+
 def read_manifest(directory: Path) -> dict:
     path = Path(directory) / MANIFEST_NAME
     if not path.is_file():

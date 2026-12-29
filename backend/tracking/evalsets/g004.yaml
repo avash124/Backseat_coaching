@@ -1,0 +1,17 @@
+# Detection eval set: g004, a whole held-out game (batch 1).
+#
+# The labels are uncorrected model PRE-LABELS until a person corrects them. Until then,
+# evaluate.py runs on this set only with --diagnostic, and those scores measure agreement with
+# players-v1, not accuracy. Once every frame is confirmed on the review page, point `labels:` at
+# .../g004/corrected/labels and set labels_status: corrected.
+name: g004
+description: >
+  150 frames, 15 from each tenth of a whole game (277,327 frames), 1080p at 60 fps from an
+  operated, panning camera (community TV). Gym, teams and camera are in no training group, so
+  this measures generalization across games. Rights to the footage are unconfirmed: internal
+  evaluation only.
+groups: [g004]
+images: ../datasets/own/labeling/g004-batch1/g004/images
+labels: ../datasets/own/labeling/g004-batch1/g004/labels
+labels_status: prelabel
+classes: [player, referee]

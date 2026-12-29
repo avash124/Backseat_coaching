@@ -17,6 +17,8 @@ Stable contract (the court stage chains these to propagate its calibration):
   while a keyframe lasts; a fixed camera keeps a single keyframe.
 - ``CameraMotion.load(path)`` reads it; ``CameraMotion.cumulative()`` returns, per
   frame, the homography from its shot's first frame to that frame.
+- ``CameraMotion.cumulative_shift_zoom()`` is the same with every step reduced to a shift
+  and a zoom, for the tracker's pan correction (see ``shift_and_zoom``).
 
 Why one homography is enough: an operated camera on a tripod pans, tilts and zooms
 about (nearly) its optical centre, and pure rotation + zoom moves every scene point,
@@ -29,7 +31,7 @@ against court lines.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise, zip_longest
 from pathlib import Path
@@ -38,7 +40,7 @@ import cv2
 import numpy as np
 
 from tracking.config import MOTION_VERSION, DecodeConfig, MotionConfig, ShotConfig
-from tracking.decode import VideoReader
+from tracking.decode import _TURNS, VideoReader
 from tracking.schemas import CameraMotionArtifact, CameraMotionFrame, VideoMetadata
 from tracking.shots import ShotDetector
 
@@ -115,6 +117,25 @@ def apply_homography(H: np.ndarray, points: np.ndarray) -> np.ndarray:
     points = np.asarray(points, np.float64).reshape(-1, 2)
     homogeneous = np.column_stack((points, np.ones(len(points)))) @ np.asarray(H).T
     return homogeneous[:, :2] / homogeneous[:, 2:3]
+
+
+def shift_and_zoom(H: np.ndarray, width: int, height: int) -> np.ndarray:
+    """The part of one step that only shifts and zooms the picture, as a 3x3 matrix.
+
+    Chained homographies can't take boxes back over a long pan: past about 90 degrees from
+    the first view a point has no place in it, and long before that boxes are stretched.
+    Shifts and zooms keep every box a box of the same shape, however far the camera went.
+    What they leave out of a single step (at the picture's sides, a fraction of a turning
+    camera's movement) is small, and a tracker only looks back about a second.
+    """
+    # Halfway between centre and border, so the error is spread over the picture.
+    points = np.array([[width * x, height * y] for x in (0.25, 0.75) for y in (0.25, 0.75)])
+    moved = apply_homography(H, points)
+    centre, moved_centre = points.mean(axis=0), moved.mean(axis=0)
+    around = points - centre
+    zoom = float(((moved - moved_centre) * around).sum() / (around**2).sum())
+    dx, dy = moved_centre - zoom * centre
+    return np.array([[zoom, 0.0, dx], [0.0, zoom, dy], [0.0, 0.0, 1.0]])
 
 
 def estimation_scale(shape: tuple[int, ...], config: MotionConfig) -> float:
@@ -355,25 +376,31 @@ def detect_static_overlays(gray_frames: Sequence[np.ndarray], config: MotionConf
 
 
 def sample_gray_frames(video: Path, count: int) -> list[np.ndarray]:
-    """``count`` grayscale frames spread over the video, read by seeking (no full decode)."""
+    """``count`` grayscale frames spread over the video, read by seeking (no full decode).
+
+    Upright, because the overlays found in them are masked in VideoReader's frames."""
     import av
 
     frames = []
-    with av.open(str(video)) as container:
+    # Titles that aren't UTF-8 don't matter here either (see decode.py).
+    with av.open(str(video), metadata_errors="replace") as container:
         stream = container.streams.video[0]
-        duration = (
-            float(stream.duration * stream.time_base)
+        start = float((stream.start_time or 0) * stream.time_base)
+        end = (
+            start + float(stream.duration * stream.time_base)
             if stream.duration
-            else float(container.duration or 0) / 1e6
+            else float(container.duration or 0) / 1e6  # Matroska's counts from zero
         )
-        if duration <= 0:
+        if end <= start:
             return frames
         for k in range(count):
-            target = duration * (k + 0.5) / count
+            target = start + (end - start) * (k + 0.5) / count
             container.seek(int(target / stream.time_base), stream=stream, backward=True)
             for frame in container.decode(stream):
                 if frame.time is None or frame.time >= target:
-                    frames.append(frame.to_ndarray(format="gray"))
+                    gray = frame.to_ndarray(format="gray")
+                    turn = _TURNS.get(frame.rotation % 360)
+                    frames.append(gray if turn is None else cv2.rotate(gray, turn))
                     break
     return frames
 
@@ -517,12 +544,19 @@ class CameraMotion:
         Steps are keyframe-relative, so the chain only drifts at keyframe changes; over
         long pans, still re-anchor against the scene (court lines).
         """
+        return self._chain(lambda H: H)
+
+    def cumulative_shift_zoom(self) -> dict[int, np.ndarray]:
+        """Like ``cumulative``, with each step reduced by ``shift_and_zoom`` first."""
+        return self._chain(lambda H: shift_and_zoom(H, self.video.width, self.video.height))
+
+    def _chain(self, step: Callable[[np.ndarray], np.ndarray]) -> dict[int, np.ndarray]:
         result, current = {}, IDENTITY.copy()
         for frame in self.frames:
             if frame.reset:
                 current = IDENTITY.copy()
             elif frame.ok:
-                current = np.asarray(frame.H, np.float64) @ current
+                current = step(np.asarray(frame.H, np.float64)) @ current
                 current = current / current[2, 2]
             result[frame.frame_index] = current.copy()
         return result

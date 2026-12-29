@@ -13,9 +13,14 @@ labeling tools extracted). Every file must follow the shared naming convention
 segment). An empty label file is an explicit "nothing here" frame; a labeled input frame
 with no label file is an error, never a silent background frame.
 
+Every frame must be listed in the `batch.json` the labeling tools wrote next to its images, and
+`footage.check_frames` must agree that its film shows that group there. A name proves nothing.
+Labels count as corrected only with a valid record (`labeling.corrected_import`), so import a
+finished CVAT export with `labeling import-cvat` first.
+
 Run from backend:
-    python -m tracking.datasets.own_footage --input ../exports/game1-cvat \
-        --images ../frames --destination ../datasets/own/players_own_v1 --license internal
+    python -m tracking.datasets.own_footage --input <batch>/corrected \
+        --images <batch>/images --destination ../datasets/own/players_own_v1 --license internal
 
 Output: the standard layout (see common.py) with groups split by `splits.py` (seeded,
 quarantine enforced) and a `dataset_manifest.json` recording inputs, per-class counts,
@@ -26,6 +31,7 @@ import argparse
 import json
 import shutil
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,7 +40,6 @@ import yaml
 from tracking.datasets import taxonomy
 from tracking.datasets.common import (
     IMAGE_SUFFIXES,
-    LABEL_QUALITIES,
     data_yaml_text,
     dataset_names,
     dataset_sha256,
@@ -45,7 +50,16 @@ from tracking.datasets.common import (
     worst_label_quality,
     write_manifest,
 )
-from tracking.datasets.splits import load_quarantine, quarantine_record, split_groups
+from tracking.datasets.splits import QuarantineError, quarantine_record, split_groups
+from tracking.footage import (
+    GROUPS_FILE,
+    QUARANTINE_FILE,
+    Footage,
+    FootageError,
+    check_frames,
+    load_footage,
+)
+from tracking.labeling import corrected_import
 
 SOURCE = "own-footage"
 NAMES_FILES = ("obj.names", "classes.txt", "data.yaml")
@@ -61,11 +75,16 @@ OS_JUNK = frozenset({"thumbs.db", "desktop.ini", ".ds_store"})
 class LabelInput:
     root: Path
     kind: str
-    names: tuple[str, ...]
+    names: tuple[str, ...]  # by class id
     names_file: str | None
+    labeled: tuple[str, ...]  # the classes somebody looked for; the others are unknown, not absent
 
 
 def read_input_names(root: Path) -> LabelInput:
+    record = corrected_import(root / "labels")
+    if record:  # our tools write canonical ids, whatever order the names are listed in
+        return LabelInput(root, "corrected", taxonomy.CANONICAL_CLASSES, "import.json",
+                          tuple(record["export_names"]))
     for filename in NAMES_FILES:
         path = root / filename
         if not path.is_file():
@@ -77,8 +96,9 @@ def read_input_names(root: Path) -> LabelInput:
             names = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
             names = [name for name in names if name]
             kind = "cvat-yolo-1.1" if filename == "obj.names" else "yolo-classes-txt"
-        return LabelInput(root, kind, tuple(names), filename)
-    return LabelInput(root, "canonical-ids", taxonomy.CANONICAL_CLASSES, None)
+        return LabelInput(root, kind, tuple(names), filename, tuple(names))
+    return LabelInput(root, "canonical-ids", taxonomy.CANONICAL_CLASSES, None,
+                      taxonomy.CANONICAL_CLASSES)
 
 
 def _scan(root: Path, *, labels: bool) -> tuple[dict[str, Path], dict[str, Path], list[str]]:
@@ -109,17 +129,14 @@ def _scan(root: Path, *, labels: bool) -> tuple[dict[str, Path], dict[str, Path]
 def detect_label_quality(root: Path) -> str:
     """Label quality of an input folder from the metadata the labeling tools write.
 
-    `labeling import-cvat` writes import.json (status corrected) beside `labels/`;
-    `labeling sample` / `labeling teacher` write batch.json whose prelabel.status is
-    `prelabel` / `pseudo-label`. Anything else is `unknown` (pass `label_quality=`).
+    `corrected` needs a record of a person's correction that still fits `labels/`
+    (`labeling.corrected_import`). `labeling sample` / `labeling teacher` write batch.json whose
+    prelabel.status is `prelabel` / `pseudo-label`. Anything else is `unknown`.
     """
     root = Path(root)
+    if corrected_import(root / "labels"):
+        return "corrected"
     for directory in (root, root.parent):
-        path = directory / "import.json"
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("kind") == "cvat_import" and data.get("status") == "corrected":
-                return "corrected"
         path = directory / "batch.json"
         if path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -127,6 +144,29 @@ def detect_label_quality(root: Path) -> str:
             if status in ("prelabel", "pseudo-label"):
                 return status
     return "unknown"
+
+
+def batch_times(batch_file: Path, stems: Iterable[str], footage: Footage) -> dict[str, float]:
+    """Time of each of `stems` that a batch lists, after checking that its film shows the group
+    there. Refuses held-out groups, and held-out frames under the name of a training group."""
+    batch = json.loads(Path(batch_file).read_text(encoding="utf-8"))
+    wanted = set(stems)
+    times = {}
+    by_group: dict[str, list[tuple[int, float]]] = {}
+    for frame in batch["frames"]:
+        stem = Path(frame["image"]).stem
+        if stem not in wanted:
+            continue
+        group, index = parse_frame_stem(stem)
+        if index != frame["frame_index"]:
+            raise FootageError(f"{batch_file}: {stem} is listed as frame {frame['frame_index']}")
+        times[stem] = float(frame["timestamp_s"])
+        by_group.setdefault(group, []).append((index, times[stem]))
+    for group, frames in by_group.items():
+        if check_frames(batch["video"]["sha256"], group, frames, footage).held_out:
+            raise QuarantineError(f"{batch_file}: {group} is held out for evaluation "
+                                  f"(quarantine.yaml). It never enters a training dataset.")
+    return times
 
 
 def _fail(message: str, items: list[str]) -> None:
@@ -194,26 +234,29 @@ def build(
     seed: int = 42,
     val_fraction: float = 0.1,
     test_fraction: float = 0.1,
-    quarantine_path: Path | None = None,
+    groups_path: Path = GROUPS_FILE,
+    quarantine_path: Path = QUARANTINE_FILE,
     source_version: str | None = None,
     license: str | None = None,
-    label_quality: str | None = None,
 ) -> dict:
-    """`label_quality` overrides auto-detection (detect_label_quality) for every input,
-    e.g. "corrected" for a raw CVAT export that a human finished."""
     destination = Path(destination).resolve()
     if destination.exists():
         raise FileExistsError(f"Refusing to overwrite {destination}")
-    if label_quality is not None and label_quality not in LABEL_QUALITIES:
-        raise ValueError(f"label_quality must be one of {LABEL_QUALITIES}")
     names = list(taxonomy.select_classes(classes))
     frames, label_inputs = collect(inputs, image_dirs)
-    qualities = {str(li.root): label_quality or detect_label_quality(li.root)
-                 for li in label_inputs}
+    footage = load_footage(groups_path, quarantine_path)
+    unproven = set(frames)
+    for folder in [li.root for li in label_inputs] + [Path(p).resolve() for p in image_dirs]:
+        for batch_file in (folder / "batch.json", folder.parent / "batch.json"):
+            if batch_file.is_file():
+                unproven -= batch_times(batch_file, frames, footage).keys()
+    _fail("Frames that no batch.json lists, so nobody can tell which film they are from (pass "
+          "the images folder of their labeling batch with --images)", sorted(unproven))
+    qualities = {str(li.root): detect_label_quality(li.root) for li in label_inputs}
     class_maps = {li.root: taxonomy.class_map(SOURCE, li.names, names) for li in label_inputs}
     table = taxonomy.source_remap(SOURCE)
     for li in label_inputs:
-        missing = [name for name in names if name not in {table[n] for n in li.names}]
+        missing = [name for name in names if name not in {table[n] for n in li.labeled}]
         if missing:
             raise ValueError(
                 f"{li.root} does not label {missing}; selecting them would teach the model "
@@ -237,10 +280,8 @@ def build(
         records[stem] = (image, group, remapped.text, remapped.counts)
         frames_per_group[group] += 1
 
-    quarantine = load_quarantine(quarantine_path)
     splits = split_groups(
         frames_per_group, seed=seed, val_fraction=val_fraction, test_fraction=test_fraction,
-        quarantine=quarantine,
     )
     group_to_split = {group: split for split, groups in splits.items() for group in groups}
 
@@ -316,19 +357,14 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--test-fraction", type=float, default=0.1)
-    parser.add_argument("--quarantine", type=Path, default=None,
-                        help="override evalsets/quarantine.yaml")
     parser.add_argument("--source-version", default=None)
     parser.add_argument("--license", default=None)
-    parser.add_argument("--label-quality", choices=LABEL_QUALITIES, default=None,
-                        help="override auto-detection, e.g. corrected for a raw CVAT export")
     args = parser.parse_args(argv)
     warn_missing_provenance(args.source_version, args.license)
     manifest = build(
         args.input, args.destination, image_dirs=args.images, classes=args.classes,
         seed=args.seed, val_fraction=args.val_fraction, test_fraction=args.test_fraction,
-        quarantine_path=args.quarantine, source_version=args.source_version,
-        license=args.license, label_quality=args.label_quality,
+        source_version=args.source_version, license=args.license,
     )
     print(f"Built {args.destination.resolve()}")
     print(f"Groups: { {k: len(v) for k, v in manifest['groups'].items()} }")

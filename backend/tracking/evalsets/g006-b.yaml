@@ -1,0 +1,11 @@
+# After every frame is confirmed, use g006-b/corrected/labels and labels_status: corrected.
+name: g006-b
+description: >
+  Harvard vs. Duke, 1080p broadcast from 46:30 to the end. Internal use only.
+  Within-game evaluation with the same teams and camera as g006-a. Check for
+  repeated plays before using these results to compare models trained on g006-a.
+groups: [g006-b]
+images: ~/nextup-data/labeling/g006-batch1/g006-b/images
+labels: ~/nextup-data/labeling/g006-batch1/g006-b/labels
+labels_status: prelabel
+classes: [player, referee, basketball]

@@ -1,0 +1,78 @@
+/* On top of frames.css, which gives both pages their look. */
+body {
+  grid-template: minmax(0, 1fr) 232px / minmax(0, 1fr) 300px;
+}
+
+#timeline {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+#timeline canvas {
+  display: block;
+  width: 100%;
+  cursor: pointer;
+}
+
+#head {
+  height: 26px;
+}
+
+#scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+}
+
+#detail {
+  height: 34px;
+  border-top: 1px solid var(--line);
+}
+
+#name {
+  width: 150px;
+}
+
+#about {
+  min-height: 2.8em;
+  margin-top: 4px;
+}
+
+#moments {
+  height: 150px;
+  margin: 4px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+#moments li {
+  display: flex;
+  gap: 8px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#moments li:hover {
+  background: var(--line);
+}
+
+#moments li.seen {
+  color: var(--dim);
+  text-decoration: line-through;
+}
+
+#moments li.now {
+  outline: 1px solid var(--text);
+  outline-offset: -1px;
+}
+
+#moments span {
+  width: 44px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}

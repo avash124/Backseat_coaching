@@ -1,0 +1,17 @@
+# Detection eval set: g005, game 2 of film 1 (see groups.yaml), held out as a whole (batch 1).
+#
+# The labels are uncorrected model PRE-LABELS until a person corrects them. Until then,
+# evaluate.py runs on this set only with --diagnostic, and those scores measure agreement with
+# the model that made the labels, not accuracy. Once every frame is confirmed on the review page,
+# point `labels:` at .../g005/corrected/labels and set labels_status: corrected.
+name: g005
+description: >
+  Frames of a whole held-out game (tip-off at 4676 s, film ends during play at 7750.5 s), 1080p
+  from a panning camera (a moving crop of a stitched panorama). The teams are in no training
+  group; gym and camera are those of training groups g001-a and g001-c. So this measures
+  generalization across games and teams, not across gyms.
+groups: [g005]
+images: ~/nextup-data/labeling/g005-batch1/g005/images
+labels: ~/nextup-data/labeling/g005-batch1/g005/labels
+labels_status: prelabel
+classes: [player, referee, basketball]

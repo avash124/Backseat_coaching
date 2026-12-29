@@ -4,6 +4,8 @@ Run from backend: python -m tracking.pipeline --video clip.mp4 --output tracking
 
 Stages, each cached separately by a key over its inputs, settings, and version:
   detect       YOLO players + referees              detections.jsonl, video.json
+  motion       camera movement, only with           camera_motion.json, motion_stats.json
+               --pan-correction
   track        duplicate merge, court filter,       tracks_raw.json, track_stats.json,
                BoxMOT tracker reset at shot cuts    track_appearance.json
   postprocess  roles, backfill, stitching,          tracks.json, postprocess.json,
@@ -36,11 +38,13 @@ from tracking.config import (
     DECODE_VERSION,
     DEFAULT_WEIGHTS,
     DETECT_VERSION,
+    MOTION_VERSION,
     POSTPROCESS_VERSION,
     SCHEMA_VERSION,
     TRACK_VERSION,
     DecodeConfig,
     DetectorConfig,
+    MotionConfig,
     PostprocessConfig,
     ShotConfig,
     TrackerConfig,
@@ -48,6 +52,7 @@ from tracking.config import (
 from tracking.court import CourtConfig, CourtFilter
 from tracking.decode import VideoReader
 from tracking.detect import PersonDetector, merge_duplicates
+from tracking.motion import CameraMotion, compute_camera_motion
 from tracking.postprocess import postprocess_tracks, proxy_metrics
 from tracking.schemas import (
     RawFrameTracks,
@@ -69,6 +74,7 @@ from tracking.track import (
 from tracking.viz import PreviewWriter
 
 DETECT_FILES = ("detections.jsonl", "video.json")
+MOTION_FILES = ("camera_motion.json", "motion_stats.json")
 TRACK_FILES = ("tracks_raw.json", "track_stats.json", "track_appearance.json")
 POSTPROCESS_FILES = ("tracks.json", "postprocess.json", "tracking_summary.json")
 PREVIEW_FILE = "annotated.mp4"
@@ -143,6 +149,28 @@ def _detect(video: Path, weights: Path, output: Path, detector_config, decode_co
     )
 
 
+def _motion(
+    video: Path,
+    output: Path,
+    header: dict,
+    decode_config: DecodeConfig,
+    shot_config: ShotConfig,
+    config: MotionConfig,
+):
+    started = perf_counter()
+    stats = compute_camera_motion(
+        video,
+        output / "detections.jsonl",
+        output / "camera_motion.json",
+        header,
+        decode_config,
+        shot_config,
+        config,
+    )
+    stats["motion_seconds"] = round(perf_counter() - started, 3)
+    write_json(output / "motion_stats.json", stats)
+
+
 def _track(
     video: Path,
     output: Path,
@@ -161,6 +189,12 @@ def _track(
     appearance = AppearanceSummary()
     metadata = VideoMetadata.model_validate(header["video"])
     court = CourtFilter(court_config, metadata.width, metadata.height) if court_config else None
+    # Its chain restarts at the same cuts as the tracker: same frames, same shot settings.
+    views = (
+        CameraMotion.load(output / "camera_motion.json").cumulative_shift_zoom()
+        if config.pan_correction
+        else None
+    )
     cuts: list[ShotCut] = []
     class_ids = [int(key) for key in header["class_names"]]
     counts = dict.fromkeys(
@@ -196,11 +230,9 @@ def _track(
             if cut is not None:
                 cuts.append(cut)
                 tracker.reset()
-            confirmed = tracker.update(boxes, frame.image)
+            confirmed = tracker.update(boxes, frame.image, views and views[frame.index])
             observations = []
             for item in sorted(confirmed + tracker.tentative, key=lambda x: x.track_id):
-                if not 0 <= item.detection_index < len(scores):
-                    raise ValueError(f"{config.kind} returned a track without its detection")
                 appearance.add(frame.image, item.track_id, item.bbox_xyxy)
                 observations.append(
                     RawObservation(
@@ -375,11 +407,13 @@ def run_pipeline(
     postprocess_files = POSTPROCESS_FILES + ((PREVIEW_FILE,) if preview else ())
     artifacts = (
         *DETECT_FILES,
+        *MOTION_FILES,
         *TRACK_FILES,
         *POSTPROCESS_FILES,
         PREVIEW_FILE,
         "run.json",
         "detect.complete.json",
+        "motion.complete.json",
         "track.complete.json",
         "postprocess.complete.json",
     )
@@ -421,9 +455,27 @@ def run_pipeline(
         print("Reusing saved detections.", flush=True)
     detection_seconds = perf_counter() - started
     metadata = json.loads((output / "video.json").read_text(encoding="utf-8"))
+    provenance["detections_sha256"] = sha256_file(output / "detections.jsonl")
+    if tracker_config.pan_correction:
+        motion_config = MotionConfig()
+        provenance.update(
+            {
+                "motion_version": MOTION_VERSION,
+                "motion": motion_config.model_dump(),
+                "shots": shot_config.model_dump(),
+            }
+        )
+        motion_key = fingerprint({"detect_key": detect_key, **provenance})
+        if not stage_is_complete(output, "motion", motion_key, MOTION_FILES):
+            print("Measuring camera motion...", flush=True)
+            motion_header = {"video": metadata["video"], "provenance": dict(provenance)}
+            _motion(video, output, motion_header, decode_config, shot_config, motion_config)
+            complete_stage(output, "motion", motion_key, MOTION_FILES)
+        else:
+            print("Reusing saved camera motion.", flush=True)
+        provenance["camera_motion_sha256"] = sha256_file(output / "camera_motion.json")
     provenance.update(
         {
-            "detections_sha256": sha256_file(output / "detections.jsonl"),
             "track_version": TRACK_VERSION,
             "tracker": tracker_config.model_dump(),
             "shots": shot_config.model_dump(),
@@ -535,6 +587,12 @@ def add_tracking_arguments(parser: argparse.ArgumentParser):
         default=tracker.reid_weights,
         help="BoxMOT ReID checkpoint name, looked up in tracking/weights/reid",
     )
+    parser.add_argument(
+        "--pan-correction",
+        action=argparse.BooleanOptionalAction,
+        default=tracker.pan_correction,
+        help="Take camera movement out of the boxes before association (ocsort only)",
+    )
     parser.add_argument("--shots", action=argparse.BooleanOptionalAction, default=shots.enabled)
     parser.add_argument("--shot-threshold", type=float, default=shots.threshold)
     parser.add_argument("--min-shot-seconds", type=float, default=shots.min_shot_seconds)
@@ -570,6 +628,7 @@ def tracking_configs(args) -> tuple[TrackerConfig, ShotConfig, PostprocessConfig
             use_byte=args.use_byte,
             appearance=args.appearance,
             reid_weights=args.reid_weights,
+            pan_correction=args.pan_correction,
         ),
         ShotConfig(
             enabled=args.shots,

@@ -1,0 +1,29 @@
+# Player detector for internal comparison only: all training film, g002-a included. g002 is a
+# streamed game with unconfirmed rights, and the start weights saw NBA broadcasts. NEVER SHIP IT.
+#
+# Run from backend/:  python -m tracking.training recipe tracking/train_requests/internal
+classes: [player, referee]  # g002 has no ball labels; without the ball class that doesn't matter
+license: internal only (g002 rights unconfirmed, start weights trained on NBA frames)
+source_version: g001 game 1 + g002-a
+# As in the shippable recipe. g002's part is its most doubtful frames, so its val is harder than
+# the game itself.
+val_fraction: 0.2
+val_blocks: 4
+# No repeated frames (weight 1): g001 already is most of the set, and repeating frames of one game
+# only teaches that game's two teams by heart.
+inputs:
+  - group: g001-a
+    labels:
+      - ~/nextup-data/labeling/g001-batch1-ball/g001-a/corrected
+      - ~/nextup-data/labeling/g001-batch1-ball/g001-a
+    images: ~/nextup-data/labeling/g001-batch1-ball/g001-a/images
+  - group: g001-c
+    labels:
+      - ~/nextup-data/labeling/g001-batch2/g001-c/corrected
+      - ~/nextup-data/labeling/g001-batch2/g001-c
+    images: ~/nextup-data/labeling/g001-batch2/g001-c/images
+  - group: g002-a
+    labels:
+      - ~/nextup-data/labeling/g002-top200/g002-a/corrected
+      - ~/nextup-data/labeling/g002-top200/g002-a
+    images: ~/nextup-data/labeling/g002-top200/g002-a/images

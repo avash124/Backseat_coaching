@@ -10,7 +10,9 @@ report that justified it, and a status:
     retired    previously promoted
 
 Training jobs only ever add candidates. `promote` is a deliberate human CLI step (PLAN.md
-M4) that requires an eval report and typing the model name back:
+M4) that requires typing the model name back and an eval report which compares the candidate
+with the promoted model on held-out film (`check_eval_report`). Whether the numbers are good
+enough is for that person to judge: without --confirm it only prints them.
 
     python -m tracking.registry list
     python -m tracking.registry verify
@@ -36,7 +38,11 @@ from tracking.datasets.common import (
     PROMOTABLE_LABEL_QUALITIES,
     file_sha256,
     label_quality,
+    run_label_quality,
+    training_groups,
+    worst_label_quality,
 )
+from tracking.datasets.splits import QUARANTINE_PATH, load_quarantine
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = Path(__file__).resolve().parent / "weights_registry.json"
@@ -50,6 +56,10 @@ class WeightsIntegrityError(ValueError):
 
 class LabelQualityError(ValueError):
     """Weights trained on uncorrected (or unproven) labels cannot be promoted."""
+
+
+class EvalReportError(ValueError):
+    """The eval report is no valid comparison with the promoted weights on held-out film."""
 
 
 class WeightsRecord(BaseModel):
@@ -66,6 +76,7 @@ class WeightsRecord(BaseModel):
     base_model: str | None = None
     dataset_sha256: str | None = Field(default=None, pattern=SHA256)
     dataset_manifest: str | None = None
+    training_groups: tuple[str, ...] = ()
     training_run_id: str | None = None
     weights_manifest: str | None = None
     eval_report: str | None = None
@@ -130,7 +141,7 @@ def save_registry(registry: Registry, path: Path = REGISTRY_PATH) -> None:
 
 
 def local_path(record: WeightsRecord, base: Path = BACKEND_ROOT) -> Path | None:
-    return (Path(base) / record.path).resolve() if record.path else None
+    return (Path(base) / Path(record.path).expanduser()).resolve() if record.path else None
 
 
 def verify_record(record: WeightsRecord, base: Path = BACKEND_ROOT) -> Path:
@@ -156,11 +167,12 @@ def promoted_weights(role: str = "player-detector", *, path: Path = REGISTRY_PAT
 
 
 def _relative(path: Path, base: Path) -> str:
+    """Relative to backend/ or to `~`: the registry is public, a full path names the user."""
     path = Path(path).resolve()
-    try:
-        return path.relative_to(Path(base).resolve()).as_posix()
-    except ValueError:
-        return path.as_posix()
+    for root, prefix in ((Path(base).resolve(), ""), (Path.home().resolve(), "~/")):
+        if path.is_relative_to(root):
+            return prefix + path.relative_to(root).as_posix()
+    return path.as_posix()
 
 
 def record_from_manifest(manifest: dict, *, weights_path: Path | None = None,
@@ -183,10 +195,11 @@ def record_from_manifest(manifest: dict, *, weights_path: Path | None = None,
         classes=tuple(manifest["classes"]),
         base_model=start.get("model"),
         dataset_sha256=manifest["dataset"]["sha256"],
+        training_groups=tuple(manifest["dataset"].get("training_groups", ())),
         training_run_id=manifest.get("run_id"),
         weights_manifest=_relative(manifest_path, base) if manifest_path else None,
         ultralytics_version=(manifest.get("versions") or {}).get("ultralytics"),
-        label_quality=manifest["dataset"].get("label_quality"),
+        label_quality=run_label_quality(manifest["dataset"].get("label_quality"), start),
         created_at=manifest.get("created_at"),
     )
 
@@ -216,7 +229,9 @@ def record_from_run(run_dir: Path, *, name: str, role: str = "player-detector",
     for filename in (RESULT_NAME, RESOLVED_CONFIG_NAME, MANIFEST_NAME):
         shutil.copy2(run_dir / filename, target / filename)
     dataset_manifest = json.loads((target / MANIFEST_NAME).read_text(encoding="utf-8"))
-    start = resolved.get("start_weights") or {}
+    base_model = (resolved.get("start_weights") or {}).get("model")
+    if base_model and Path(base_model).is_absolute():
+        base_model = _relative(base_model, base)
     return WeightsRecord(
         name=name,
         role=role,
@@ -225,33 +240,43 @@ def record_from_run(run_dir: Path, *, name: str, role: str = "player-detector",
         path=_relative(best, base),
         imgsz=result.imgsz,
         classes=tuple(result.classes),
-        base_model=start.get("model"),
+        base_model=base_model,
         dataset_sha256=result.dataset_sha256,
         dataset_manifest=_relative(target / MANIFEST_NAME, base),
+        training_groups=tuple(resolved.get("dataset", {}).get("training_groups", ())),
         training_run_id=f"local:{_relative(run_dir, base)}",
         ultralytics_version=(resolved.get("versions") or {}).get("ultralytics"),
-        label_quality=label_quality(dataset_manifest),
+        label_quality=run_label_quality(label_quality(dataset_manifest),
+                                        resolved.get("start_weights")),
         created_at=resolved.get("started_at"),
         notes=f"Local GPU run ({(resolved.get('versions') or {}).get('gpu')}).",
     )
 
 
+def _dataset_manifest(record: WeightsRecord, base: Path) -> dict | None:
+    if not record.dataset_manifest:
+        return None
+    path = Path(base) / Path(record.dataset_manifest).expanduser()
+    if not path.is_file():
+        raise EvalReportError(f"Missing dataset manifest for {record.name}: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def check_label_quality(record: WeightsRecord, base: Path = BACKEND_ROOT) -> str:
     """Raise LabelQualityError unless the weights were trained on human labels only.
 
-    The dataset manifest is the source of truth when the record points at one; the
-    record's own field is the fallback (e.g. Modal runs whose manifest is on a volume).
+    The record may be worse than the dataset manifest it points at, because the start weights
+    count too, but never better. Without a manifest (it may be on a Modal volume) the record
+    decides, and without a quality in the record the manifest.
     """
     quality = record.label_quality
-    if record.dataset_manifest:
-        path = Path(record.dataset_manifest)
-        path = path if path.is_absolute() else Path(base) / path
-        if path.is_file():
-            recorded = label_quality(json.loads(path.read_text(encoding="utf-8")))
-            if quality is not None and quality != recorded:
-                raise LabelQualityError(f"{record.name}: registry says label_quality "
-                                        f"{quality!r}, its dataset manifest says {recorded!r}")
-            quality = recorded
+    manifest = _dataset_manifest(record, base)
+    if manifest is not None:
+        recorded = label_quality(manifest)
+        quality = quality or recorded
+        if quality != worst_label_quality([quality, recorded]):
+            raise LabelQualityError(f"{record.name}: registry says label_quality "
+                                    f"{quality!r}, its dataset manifest says {recorded!r}")
     if quality not in PROMOTABLE_LABEL_QUALITIES:
         raise LabelQualityError(
             f"{record.name} was trained on {quality or 'unrecorded'} labels; only weights "
@@ -272,8 +297,79 @@ def add_candidate(record: WeightsRecord, *, path: Path = REGISTRY_PATH) -> Regis
     return registry
 
 
+def check_eval_report(report: dict, record: WeightsRecord, current: WeightsRecord | None, *,
+                      quarantine_path: Path = QUARANTINE_PATH, base: Path = BACKEND_ROOT) -> None:
+    """Raise EvalReportError unless `report` compares `record` with the promoted model `current`
+    on film that is held out: in the quarantine list, and not in the candidate's training data."""
+    problems = []
+    if report.get("kind") != "detection":
+        problems.append(f"it is a {report.get('kind') or 'nameless'} report, not a detection one")
+    if report.get("diagnostic") is not False or report.get("diagnostic_reasons"):
+        reasons = "; ".join(report.get("diagnostic_reasons") or ["it doesn't say otherwise"])
+        problems.append(f"it is diagnostic, not a measurement ({reasons})")
+    model = report.get("model") or {}
+    scored = model.get("weights_sha256")
+    if scored != record.sha256:
+        problems.append(f"it scored other weights ({str(scored)[:12]}, not {record.sha256[:12]})")
+    elif model.get("imgsz") != record.imgsz:
+        problems.append(f"it scored {record.name} at image size {model.get('imgsz')}, not "
+                        f"{record.imgsz}")
+    scored_set = report.get("evalset") or {}
+    groups = set(scored_set.get("groups") or [])
+    quarantine = load_quarantine(quarantine_path)
+    open_groups = sorted(groups - quarantine)
+    if not groups or open_groups:
+        problems.append(f"its set isn't held out: {open_groups or 'no groups'} not in "
+                        f"quarantine.yaml")
+    trained_on = training_groups(_dataset_manifest(record, base) or {})
+    trained_on.update(record.training_groups)
+    seen = sorted(groups & trained_on)
+    if seen:
+        problems.append(f"{record.name} was trained on {seen}, which it is scored on")
+    if current is not None:
+        baseline = report.get("baseline") or {}
+        if baseline.get("weights_sha256") != current.sha256:
+            problems.append(f"it has no comparison with {current.name}, the promoted model")
+        elif baseline.get("comparable") is not True:
+            reasons = "; ".join(baseline.get("reasons") or ["no reason given"])
+            problems.append(f"its comparison with {current.name} isn't valid ({reasons})")
+    if not problems:
+        # The reviewer may have reopened a frame or replaced the labels after scoring.
+        from tracking.evaluate import (
+            evalset_footage_reasons,
+            evalset_policy_reasons,
+            load_evalset,
+            load_evalset_images,
+        )
+
+        try:
+            live = load_evalset(scored_set.get("name"), Path(base) / "tracking/evalsets", base)
+            problems.extend(evalset_policy_reasons(live, quarantine))
+            problems.extend(evalset_footage_reasons(
+                live, quarantine_path.with_name("groups.yaml"), quarantine_path))
+            if not problems:
+                _, hashes = load_evalset_images(live)
+                if set(live.groups) != groups or any(
+                    scored_set.get(key) != value for key, value in hashes.items()
+                ):
+                    problems.append("the evaluation groups, pictures or labels changed")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            problems.append(f"the evaluation set cannot be verified ({error})")
+    if problems:
+        detect = "python -m tracking.evaluate detect --evalset SET --weights"
+        steps = [f"{detect} {record.path or 'CANDIDATE'} --out candidate.json"]
+        if current is not None:
+            steps = [f"{detect} {current.path} --out current.json",
+                     f"{steps[0]} --baseline current.json"]
+        raise EvalReportError(
+            f"This report can't promote {record.name}: " + "; ".join(problems)
+            + ". Run on a held-out set with corrected labels, without --diagnostic:\n  "
+            + "\n  ".join(steps))
+
+
 def promote(name: str, *, eval_report: Path, promoted_by: str, path: Path = REGISTRY_PATH,
-            base: Path = BACKEND_ROOT, now: str | None = None) -> Registry:
+            base: Path = BACKEND_ROOT, quarantine_path: Path = QUARANTINE_PATH,
+            now: str | None = None) -> Registry:
     """Make `name` the promoted model of its role; the previous one becomes retired."""
     if not promoted_by.strip():
         raise ValueError("promoted_by is required: promotion is a human decision")
@@ -281,10 +377,13 @@ def promote(name: str, *, eval_report: Path, promoted_by: str, path: Path = REGI
     record = registry.get(name)
     if record.status != "candidate":
         raise ValueError(f"{name} is {record.status}; only candidates can be promoted")
-    report = Path(eval_report)
+    report = Path(eval_report).expanduser()
     report = report if report.is_absolute() else Path(base) / report
     if not report.is_file():
         raise FileNotFoundError(f"Eval report {report} not found; promotion needs one (M4)")
+    previous = registry.promoted(record.role)
+    check_eval_report(json.loads(report.read_text(encoding="utf-8")), record, previous,
+                      quarantine_path=quarantine_path, base=base)
     check_label_quality(record, base)
     verify_record(record, base)
     now = now or datetime.now(UTC).isoformat(timespec="seconds")
@@ -292,12 +391,25 @@ def promote(name: str, *, eval_report: Path, promoted_by: str, path: Path = REGI
         "status": "promoted", "eval_report": _relative(report, base),
         "promoted_at": now, "promoted_by": promoted_by,
     })]
-    previous = registry.promoted(record.role)
     if previous is not None:
         updates.append(previous.model_copy(update={"status": "retired"}))
     registry = registry.replace(*updates)  # re-validates: one promoted model per role
     save_registry(registry, path)
     return registry
+
+
+def _print_comparison(eval_report: Path) -> None:
+    report = json.loads(Path(eval_report).expanduser().read_text(encoding="utf-8"))
+    deltas = (report.get("baseline") or {}).get("deltas")
+    if not deltas:
+        print("The report has no comparison with the promoted model. Score the candidate again "
+              "with --baseline and the promoted model's report.")
+        return
+    print("Promoted model -> this candidate, as the report says:")
+    for key, change in deltas.items():
+        if change["delta"] is not None:
+            print(f"  {key:32} {change['baseline']:.3f} -> {change['current']:.3f}  "
+                  f"({change['delta']:+.3f})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -321,7 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     promote_cmd = commands.add_parser("promote")
     promote_cmd.add_argument("name")
     promote_cmd.add_argument("--eval-report", type=Path, required=True)
-    promote_cmd.add_argument("--confirm", required=True, help="type the model name again")
+    promote_cmd.add_argument("--confirm", help="type the model name again; without it, "
+                             "the command only shows the comparison")
     promote_cmd.add_argument("--by", required=True, help="who is promoting")
     args = parser.parse_args(argv)
 
@@ -358,7 +471,8 @@ def main(argv: list[str] | None = None) -> int:
               f"({'promotable after eval' if promotable else 'NEVER promotable'})")
     elif args.command == "promote":
         if args.confirm != args.name:
-            print("--confirm must repeat the model name exactly", file=sys.stderr)
+            _print_comparison(args.eval_report)
+            print(f"Nothing changed. To promote it, add --confirm {args.name}", file=sys.stderr)
             return 2
         registry = promote(args.name, eval_report=args.eval_report, promoted_by=args.by,
                            path=args.registry)

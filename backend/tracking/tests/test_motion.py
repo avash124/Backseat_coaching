@@ -16,8 +16,12 @@ from tracking.motion import (
     estimate_motion,
     motion_mask,
     plausible,
+    sample_gray_frames,
+    shift_and_zoom,
 )
 from tracking.schemas import CameraMotionArtifact
+from tracking.tests.test_decode import write_turned
+from tracking.tests.test_pipeline import write_video
 
 
 def texture(height=360, width=640, seed=0):
@@ -86,6 +90,42 @@ def test_implausible_jumps_are_rejected():
     jump[0, 2] = 300  # 300 px in one frame on a 640 px image
     assert not plausible(jump, 640, 360, config)
     assert not plausible(np.diag((1.5, 1.5, 1.0)), 640, 360, config)
+
+
+def test_a_shift_with_zoom_is_kept_and_a_turning_camera_becomes_one():
+    exact = np.array([[1.02, 0, -31.0], [0, 1.02, 4.0], [0, 0, 1]])
+    assert np.allclose(shift_and_zoom(exact, 1920, 1080), exact)
+    # One degree of a camera that sees 640 pixels in 50 degrees.
+    focal, turn = 320 / np.tan(np.radians(25)), np.radians(1)
+    lens = np.array([[focal, 0, 320], [0, focal, 180], [0, 0, 1]])
+    turned = [[np.cos(turn), 0, -np.sin(turn)], [0, 1, 0], [np.sin(turn), 0, np.cos(turn)]]
+    step = lens @ np.array(turned) @ np.linalg.inv(lens)
+    simple = shift_and_zoom(step, 640, 360)
+    assert simple[0, 0] == simple[1, 1] == pytest.approx(1, abs=0.001)
+    everywhere = np.array([[x, y] for x in (0, 320, 640) for y in (0, 180, 360)])
+    error = apply_homography(simple, everywhere) - apply_homography(step, everywhere)
+    assert simple[0, 2] < -12 and np.abs(error).max() < 3
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_overlay_samples_are_upright_like_the_frames(tmp_path, angle):
+    image = np.zeros((96, 160, 3), np.uint8)
+    image[:32, :64] = 255
+    path = write_turned(tmp_path / "phone.mp4", [image] * 4, [k / 30 for k in range(4)], angle)
+    samples = sample_gray_frames(path, 2)
+    assert len(samples) == 2
+    for sample in samples:
+        assert sample.shape == (96, 160)
+        assert np.abs(sample.astype(int) - image[..., 0]).mean() < 5
+
+
+@pytest.mark.parametrize("name", ["late.mp4", "late.mkv"])
+def test_overlay_samples_are_spread_over_a_film_that_starts_late(tmp_path, name):
+    path = tmp_path / name
+    images = [np.full((96, 160, 3), 10 * k, np.uint8) for k in range(24)]
+    write_video(path, images, [100 + k / 30 for k in range(24)])
+    grays = [sample.mean() for sample in sample_gray_frames(path, 4)]
+    assert grays == pytest.approx([30, 90, 150, 210], abs=15)
 
 
 def sharp_logo():

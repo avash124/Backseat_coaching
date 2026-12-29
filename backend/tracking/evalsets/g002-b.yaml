@@ -1,12 +1,13 @@
 # Detection eval set: g002-b, the quarantined last third of game g002 (batch 1).
 #
-# The labels are uncorrected model PRE-LABELS until a human corrects them in CVAT. Until
-# then, evaluate.py runs on this set only with --diagnostic, and those scores measure
-# agreement with players-v1, not accuracy. After `labeling import-cvat`, point `labels:` at
+# The labels are uncorrected model PRE-LABELS until a person corrects them. Until then,
+# evaluate.py runs on this set only with --diagnostic, and those scores measure agreement with
+# players-v1, not accuracy. Once every frame is confirmed on the review page, point `labels:` at
 # .../g002-b/corrected/labels and set labels_status: corrected.
 #
-# When correcting: bench players, coaches and spectators stay unlabeled; drop the frames
-# after the final buzzer, where fans are on the court.
+# When correcting: bench players, coaches and spectators stay unlabeled. The two frames after the
+# final buzzer (0107807 and 0107930) are labeled like any other: players in uniform on the court
+# get a box, the crowd that walks onto it doesn't.
 name: g002-b
 description: >
   Every frame of g002-b that the >=4 s spacing rule allows (293 frames, 2430.0-3601.6 s),

@@ -45,9 +45,16 @@ import modal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from tracking.datasets.common import file_sha256
-from tracking.remote.app import image
-from tracking.training import RUN_NAME_PATTERN, SHA256_PATTERN, TrainConfig
+from tracking.datasets.common import checkpoint_history, file_sha256
+from tracking.datasets.splits import QUARANTINE_PATH
+from tracking.remote.app import image as inference_image
+from tracking.training import (
+    RUN_NAME_PATTERN,
+    SHA256_PATTERN,
+    TrainConfig,
+    refuse_held_out,
+    refuse_held_out_groups,
+)
 
 # L4 (24 GB) is the right size for yolo26s at 1280 (PLAN.md §3); A100/H100 is waste here.
 # training.L4_BATCH_1280 is the matching default batch.
@@ -67,6 +74,9 @@ RESERVED_TRAIN_KEYS = frozenset({
 })
 
 app = modal.App("nextup-detector-training")
+# The Python source mount under /root excludes YAML. The worker must check the current
+# quarantine even when it reuses a dataset uploaded before a group was held out.
+image = inference_image.add_local_file(QUARANTINE_PATH, "/root/tracking/evalsets/quarantine.yaml")
 datasets_volume = modal.Volume.from_name(DATASETS_VOLUME, create_if_missing=True)
 checkpoints_volume = modal.Volume.from_name(CHECKPOINTS_VOLUME, create_if_missing=True)
 
@@ -79,6 +89,10 @@ class TrainRequest(BaseModel):
     dataset_sha256: str = Field(pattern=SHA256_PATTERN)
     start_weights: str = "yolo26s.pt"
     start_weights_sha256: str | None = Field(default=None, pattern=SHA256_PATTERN)
+    # What the registry says about the start weights; `main` fills both in for --weights.
+    start_groups: tuple[str, ...] = ()
+    start_label_quality: Literal["corrected", "public", "pseudo-label", "prelabel",
+                                 "unknown"] | None = None
     freeze_backbone: bool = False
     train: dict[str, Any] = Field(default_factory=dict)
 
@@ -164,6 +178,7 @@ def build_weights_manifest(request: TrainRequest, result, *, created_at: str | N
         "imgsz": result.imgsz,
         "classes": result.classes,
         "dataset": {"name": request.dataset, "sha256": result.dataset_sha256,
+                    "training_groups": resolved.get("dataset", {}).get("training_groups", []),
                     "source_license": resolved.get("dataset", {}).get("source_license"),
                     "label_quality": resolved.get("dataset", {}).get("label_quality")},
         "start_weights": resolved.get("start_weights"),
@@ -189,6 +204,7 @@ def prepare_dataset(dataset: str, dataset_sha256: str) -> dict:
     datasets_volume.reload()
     directory = Path(str(DATASETS_ROOT / dataset))
     manifest = verify_dataset(directory, dataset_sha256)
+    refuse_held_out(directory)
     return {
         "dataset": dataset,
         "dataset_sha256": manifest["dataset_sha256"],
@@ -234,9 +250,13 @@ def train(request: dict) -> dict:
     try:
         if req.phase == "finetune":
             result = training.finetune(cfg, cfg.model, freeze_backbone=req.freeze_backbone,
+                                       start_groups=req.start_groups,
+                                       start_label_quality=req.start_label_quality,
                                        resume=resume, on_checkpoint=commit)
         else:
             result = training.train_detector(cfg, phase=req.phase, resume=resume,
+                                             start_groups=req.start_groups,
+                                             start_label_quality=req.start_label_quality,
                                              on_checkpoint=commit)
         manifest = build_weights_manifest(req, result)
         manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n",
@@ -251,13 +271,19 @@ def main(config: str, upload_dataset: str = "", weights: str = "", verify_only: 
     from tracking.datasets.common import dataset_sha256
 
     request = load_request(Path(config))
+    if upload_dataset:
+        refuse_held_out(Path(upload_dataset).resolve())
     if weights:
         local = Path(weights).resolve()
+        groups, quality = checkpoint_history(local)
+        refuse_held_out_groups(groups)
         sha = file_sha256(local)
         key = f"{INPUTS_DIR}/{sha}.pt"
         with checkpoints_volume.batch_upload(force=True) as upload:  # content-addressed
             upload.put_file(local, f"/{key}")
         request = TrainRequest.model_validate({**request.model_dump(), "start_weights": key,
+                                               "start_groups": sorted(groups),
+                                               "start_label_quality": quality,
                                                "start_weights_sha256": sha})
         print(f"Start weights: {CHECKPOINTS_VOLUME}:/{key}", flush=True)
     if upload_dataset:

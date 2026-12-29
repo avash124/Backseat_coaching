@@ -2,7 +2,7 @@
 # Third-party human labels (labels_status: external), NOT our own corrected labels.
 # Scores are other-domain diagnostics; regenerate with
 #   python -m tracking.external_gt prepare-teamtrack
-# The group must be listed in quarantine.yaml (pending; see TRACKER_EVAL.md).
+# The group is held out in quarantine.yaml: never train on it.
 name: ext-teamtrack-fisheye
 kind: tracking
 labels_status: external

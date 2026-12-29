@@ -18,7 +18,6 @@ anything is written:
 import hashlib
 import math
 import random
-import warnings
 from collections.abc import Iterable, Mapping
 from fractions import Fraction
 from pathlib import Path
@@ -43,23 +42,37 @@ def _quarantine_path(path: Path | None) -> Path:
     return Path(path) if path is not None else QUARANTINE_PATH
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Refuses a key that appears twice. YAML keeps the last one and drops the others silently, so
+    a second `groups:` list pasted at the end of a file would undo the first."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [key.value for key, _ in node.value]
+        repeated = sorted({key for key in keys if keys.count(key) > 1})
+        if repeated:
+            raise ValueError(f"{node.start_mark.name}: {repeated} listed twice; merge the entries")
+        return super().construct_mapping(node, deep)
+
+
+def read_yaml(path: Path):
+    with Path(path).open(encoding="utf-8") as handle:
+        return yaml.load(handle, Loader=_UniqueKeyLoader)
+
+
 def load_quarantine(path: Path | None = None) -> frozenset[str]:
-    """Quarantined group ids. A missing file is an empty list, with a warning."""
+    """Quarantined group ids. An empty list is fine, a missing file is not: a mistyped path, or a
+    file the cloud sync has removed, would let every held-out game into training."""
     path = _quarantine_path(path)
     if not path.is_file():
-        warnings.warn(
-            f"Quarantine list {path} not found; treating it as empty. Eval-set groups are "
-            f"NOT protected from training until it exists.",
-            stacklevel=2,
+        raise FileNotFoundError(
+            f"No quarantine list at {path}, so held-out games are not protected from training. "
+            f"Restore the file, or point to one with an empty `groups: []`."
         )
-        return frozenset()
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if data is None:
-        return frozenset()
-    if not isinstance(data, dict) or not isinstance(data.get("groups") or [], list):
+    data = read_yaml(path)
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
         raise TypeError(f"{path} must be a mapping with a `groups:` list")
     groups = set()
-    for entry in data.get("groups") or []:
+    for entry in data["groups"]:
         if isinstance(entry, dict):  # tolerate `- id: game-1` style entries
             entry = next((entry[key] for key in ("id", "group", "name") if key in entry), None)
         groups.add(validate_group_id(entry))
@@ -69,12 +82,10 @@ def load_quarantine(path: Path | None = None) -> frozenset[str]:
 def quarantine_record(path: Path | None = None) -> dict:
     """What a manifest records about the quarantine list it was checked against."""
     path = _quarantine_path(path).resolve()
-    exists = path.is_file()
-    groups = sorted(load_quarantine(path)) if exists else []
     return {
         "path": str(path),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest() if exists else None,
-        "groups": groups,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "groups": sorted(load_quarantine(path)),
     }
 
 

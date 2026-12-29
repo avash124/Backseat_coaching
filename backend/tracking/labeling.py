@@ -1,25 +1,38 @@
-"""Labeling tools: sample frames to annotate, seed tracking ground truth, import CVAT exports.
+"""Labeling tools: sample frames, pre-label them, seed tracks, import what a person corrected.
 
-Run from ``backend/``. The step-by-step human workflow (sample -> CVAT -> correct -> export ->
-import -> evaluate) is in the docstring of ``tracking/evaluate.py``.
+Run from ``backend/``. Labels are corrected on our own pages (``tracking/review/``) or in CVAT
+(steps in the docstring of ``tracking/evaluate.py``).
 
-  python -m tracking.labeling sample --video V --group g001-b --start-s 205 --out DIR
-  python -m tracking.labeling export-tracks --tracks RUN/tracks.json --group g001-a --out DIR
-  python -m tracking.labeling import-cvat --format yolo --zip EXPORT.zip --out DIR --images DIR
-  python -m tracking.labeling import-cvat --format mot --zip EXPORT.zip --out DIR/gt/gt.txt
+  python -m tracking.labeling sample --video V --group g001-c --out BATCH --no-prelabel
+  python -m tracking.labeling teacher --batch BATCH --out BATCH2 [--classes player,referee]
+  python -m tracking.labeling select --batch BATCH2 --top 200 --out BATCH3
+  python -m tracking.labeling midpoints --batch BATCH --out BATCH4
+  python -m tracking.labeling clip --video V --group g005 --start-s S --end-s S --out CLIP.mp4
+  python -m tracking.labeling export-tracks --tracks RUN/tracks.json --group g005 --out SEED
+  python -m tracking.labeling import-cvat --format yolo --zip EXPORT.zip --group g001-c \\
+      --batch BATCH --out BATCH/corrected
+  python -m tracking.labeling import-cvat --format mot --zip EXPORT.zip --group g005 \\
+      --seed SEED --out SEED/corrected/gt.txt
 
 Shared conventions (the dataset builder depends on these; change them only together)
 -------------------------------------------------------------------------------------
 - The split unit is a *group*: a game, or a game segment while we only have one game. Group
   ids match ``[a-z0-9-]+``. No underscores, so ``stem.rpartition("_")`` always recovers it.
+  ``evalsets/groups.yaml`` ties each group to a stretch of film. ``sample``, ``midpoints`` and
+  ``clip`` refuse a group that isn't listed, and film that isn't the group's.
 - Frame images are ``{group_id}_{frame_index:07d}.jpg``. ``frame_index`` is the 0-based index
   of the decoded frame in the source video, enumerated exactly as ``tracking/decode.py`` does.
+  Pictures are upright, and times are the file's own, as there. (Batches made before 2026-12-26
+  count time from the first frame. That matters only for g003 and g004, by 0.007 s.)
 - Labels are YOLO txt files with the same stem: ``class cx cy w h``, normalized to [0, 1].
   Canonical class ids are 0 player and 1 referee. 2 basketball and 3 hoop are reserved. The ids
   are frozen: reordering them silently corrupts every label file already written.
 - Quarantine: ``tracking/evalsets/quarantine.yaml`` lists groups that never enter training.
 - Tracking ground truth is MOTChallenge ``gt.txt``: ``frame,id,x,y,w,h,conf,class,visibility``
-  with frame = frame_index + 1, pixel xywh, conf 1 (0 = ignore this box), class 1 = player.
+  with frame = frame_index + 1, pixel xywh, conf 1 (0 = ignore this box), class 1 = player and
+  2 = referee. Identity scores read class 1 only.
+- Labels count as corrected only with the ``import.json`` that ``write_corrected_labels`` or
+  ``write_corrected_tracks`` leaves beside them. ``corrected_import`` checks it against the files.
 
 Sampling heuristic (``sample``)
 -------------------------------
@@ -64,11 +77,16 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from tracking.datasets.splits import load_quarantine
+from tracking.footage import (
+    QUARANTINE_FILE,  # noqa: F401 (imported from here by the evaluation modules)
+    Footage,
+    check_sampling,
+)
+
 TRACKING_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = TRACKING_DIR.parent
 DEFAULT_WEIGHTS = TRACKING_DIR / "weights" / "players-v1.pt"
-QUARANTINE_FILE = TRACKING_DIR / "evalsets" / "quarantine.yaml"
-GROUPS_FILE = TRACKING_DIR / "evalsets" / "groups.yaml"
 
 GROUP_ID_RE = re.compile(r"[a-z0-9-]+")
 FRAME_STEM_RE = re.compile(r"(?P<group>[a-z0-9-]+)_(?P<frame>\d{7})")
@@ -76,8 +94,10 @@ FRAME_STEM_RE = re.compile(r"(?P<group>[a-z0-9-]+)_(?P<frame>\d{7})")
 LOOSE_FRAME_STEM_RE = re.compile(r"(?P<group>[a-z0-9-]+)_(?P<frame>\d+)")
 CLASS_NAMES = ("player", "referee", "basketball", "hoop")  # index = canonical id; frozen
 LABEL_CLASSES = ("player", "referee")  # classes labeled today
+MOT_LABELS = ("player", "referee")  # MOT class k = MOT_LABELS[k - 1]
 MOT_PLAYER_CLASS = 1
-MOT_LABELS = ("player",)  # MOT class k = MOT_LABELS[k - 1]
+MOT_REFEREE_CLASS = 2
+IMPORT_KINDS = ("cvat_import", "review")  # who may write corrected labels: CVAT, our own pages
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 SPACING_TOLERANCE_S = 1e-6
 THUMBNAIL_SIZE = (32, 18)
@@ -105,46 +125,6 @@ def parse_frame_stem(stem: str, strict: bool = True) -> tuple[str, int]:
         expected = "{group_id}_{frame_index:07d}" if strict else "{group_id}_{digits}"
         raise ValueError(f"File stem {stem!r} does not match {expected}")
     return match["group"], int(match["frame"])
-
-
-def load_quarantine(path: Path = QUARANTINE_FILE) -> frozenset[str]:
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
-        raise TypeError(f"{path} must contain a 'groups:' list")
-    return frozenset(check_group_id(group) for group in data["groups"])
-
-
-def load_group_registry(path: Path = GROUPS_FILE) -> dict[str, dict]:
-    """Registered groups (evalsets/groups.yaml): source video hash and time span per group."""
-    if not Path(path).is_file():
-        return {}
-    groups = (yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}).get("groups") or {}
-    if not isinstance(groups, dict):
-        raise TypeError(f"{path}: 'groups' must be a mapping of group id -> span")
-    for group_id in groups:
-        check_group_id(group_id)
-    return groups
-
-
-def check_registered_span(
-    group_id: str,
-    video_sha256: str,
-    spans: Sequence[tuple[float, float | None]],
-    registry: dict[str, dict],
-):
-    """Refuse sampling a registered group from another video or outside its time span."""
-    entry = registry.get(group_id)
-    if entry is None:
-        return
-    expected = entry.get("video_sha256")
-    if expected and expected != video_sha256:
-        raise ValueError(f"Group {group_id} is registered to a different video ({expected[:12]})")
-    low, high = float(entry.get("start_s") or 0.0), entry.get("end_s")
-    for start, end in spans:
-        if start < low - 1e-9 or (high is not None and (end is None or end > high + 1e-9)):
-            raise ValueError(
-                f"Range [{start}, {end}) leaves group {group_id}'s span [{low}, {high})"
-            )
 
 
 def sha256_file(path: Path) -> str:
@@ -274,6 +254,165 @@ def read_mot(path: Path) -> np.ndarray:
     return parse_mot_text(Path(path).read_text(encoding="utf-8"), str(path))
 
 
+# --------------------------------------------------------------------------- corrected labels
+
+
+def labels_digest(labels_dir: Path) -> str:
+    """One hash over every label file of a folder, by stem."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(labels_dir).glob("*.txt"), key=lambda path: path.stem):
+        digest.update(f"{path.stem}\0{sha256_file(path)}\n".encode())
+    return digest.hexdigest()
+
+
+def corrected_import(path: Path) -> dict | None:
+    """The record of a person's correction beside a labels folder or a ``gt.txt``, if it holds.
+
+    None unless the record says "corrected", comes from a known tool, and its hash still fits
+    the files. Labels changed by hand, or a record copied to other labels, don't count.
+    """
+    path = Path(path)
+    if path.is_dir():
+        record_path, key, content = path.parent / "import.json", "labels_sha256", labels_digest
+    else:
+        record_path, key, content = path.with_name("import.json"), "gt_sha256", sha256_file
+    if not path.exists() or not record_path.is_file():
+        return None
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if record.get("status") != "corrected" or record.get("kind") not in IMPORT_KINDS:
+        return None
+    return record if record.get(key) == content(path) else None
+
+
+def _check_import_kind(kind: str):
+    if kind not in IMPORT_KINDS:
+        raise ValueError(f"Import kind {kind!r} must be one of {IMPORT_KINDS}")
+
+
+def _check_not_reviewed(record_path: Path):
+    """An import must not replace what a person finished on the review page."""
+    if record_path.is_file() and (
+        json.loads(record_path.read_text(encoding="utf-8")).get("kind") == "review"
+    ):
+        raise ValueError(f"{record_path.parent} holds labels finished on the review page. "
+                         "Import to another folder")
+
+
+def write_corrected_labels(
+    out: Path,
+    rows: dict[str, np.ndarray],
+    *,
+    kind: str,
+    names: Sequence[str],
+    group_id: str,
+    source: dict,
+) -> dict:
+    """Write the labels a person corrected to ``out/labels`` and their record to ``out``.
+
+    ``rows`` maps each frame's stem to (N, 5) ``[canonical class, cx, cy, w, h]``, normalized;
+    a frame with nobody in it has an empty array. ``names`` are the classes that were labeled.
+    ``source`` goes into the record as it is. Whatever ``out`` held before is replaced.
+    """
+    _check_import_kind(kind)
+    out = Path(out).resolve()
+    if (out / "batch.json").exists():
+        raise ValueError(f"{out} is a batch: its labels are the model's. Write to a new folder, "
+                         f"for example {out / 'corrected'}")
+    if not rows:
+        raise ValueError("There are no label files to write")
+    boxes: Counter = Counter()
+    texts = {}
+    for stem, frame_rows in rows.items():
+        if parse_frame_stem(stem)[0] != group_id:
+            raise ValueError(f"{stem} is not in group {group_id}")
+        text = "".join(f"{int(class_id)} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}\n"
+                       for class_id, cx, cy, w, h in np.asarray(frame_rows).reshape(-1, 5))
+        for class_id in parse_yolo_text(text, stem)[:, 0].astype(int):
+            if class_id >= len(CLASS_NAMES) or CLASS_NAMES[class_id] not in names:
+                raise ValueError(f"{stem}: class {class_id} is not one of {list(names)}")
+            boxes[CLASS_NAMES[class_id]] += 1
+        texts[stem] = text
+    # The record goes first and comes back last, so labels cut off halfway never count.
+    (out / "import.json").unlink(missing_ok=True)
+    labels_dir = out / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    for path in labels_dir.glob("*.txt"):
+        if path.stem not in texts:
+            path.unlink()
+    for stem, text in texts.items():
+        (labels_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
+    record = {
+        "kind": kind,
+        "format": "yolo",
+        "status": "corrected",
+        "created_utc": _utc_now(),
+        "group_id": group_id,
+        "export_names": list(names),
+        "label_files": len(texts),
+        "boxes": dict(boxes),
+        "labels_sha256": labels_digest(labels_dir),
+        **source,
+    }
+    _write_json(out / "import.json", record)
+    return record
+
+
+def write_corrected_tracks(
+    gt: Path,
+    rows: Iterable[Sequence[float]],
+    *,
+    kind: str,
+    group_id: str,
+    video_sha256: str,
+    frame_range: Sequence[int],
+    source: dict,
+) -> dict:
+    """Write the tracks a person corrected to ``gt``, with labels.txt and the record beside it.
+
+    ``rows`` are as in ``format_mot_rows``: frame from 1, class 1 player or 2 referee.
+    ``frame_range`` is the first and last frame that was checked, counted from 0. ``source``
+    goes into the record as it is.
+    """
+    _check_import_kind(kind)
+    check_group_id(group_id)
+    gt = Path(gt).resolve()
+    if gt.parent.name == "gt" and (gt.parents[1] / "seed.json").exists():
+        raise ValueError(f"{gt} is the tracker's own output. Write to a new folder, for example "
+                         f"{gt.parents[1] / 'corrected' / 'gt.txt'}")
+    text = format_mot_rows(rows)
+    checked = parse_mot_text(text, str(gt))
+    if not len(checked):
+        raise ValueError("There are no tracks to write")
+    first, last = (int(frame) for frame in frame_range)
+    frames, classes = checked[:, 0] - 1, checked[:, 7]
+    if frames.min() < first or frames.max() > last:
+        raise ValueError(f"Boxes on frames {int(frames.min())} to {int(frames.max())} leave the "
+                         f"checked range {first} to {last}")
+    if not np.isin(classes, (MOT_PLAYER_CLASS, MOT_REFEREE_CLASS)).all():
+        raise ValueError(f"Track classes must be 1 to {len(MOT_LABELS)}: {MOT_LABELS}")
+    gt.parent.mkdir(parents=True, exist_ok=True)
+    # The record goes first and comes back last, so tracks cut off halfway never count.
+    gt.with_name("import.json").unlink(missing_ok=True)
+    gt.write_text(text, encoding="utf-8")
+    gt.with_name("labels.txt").write_text("".join(f"{n}\n" for n in MOT_LABELS), "utf-8")
+    record = {
+        "kind": kind,
+        "format": "mot",
+        "status": "corrected",
+        "created_utc": _utc_now(),
+        "group_id": group_id,
+        "video_sha256": video_sha256,
+        "frame_range": [first, last],
+        "labels": list(MOT_LABELS),
+        "boxes": {name: int((classes == k).sum()) for k, name in enumerate(MOT_LABELS, 1)},
+        "ids": len(np.unique(checked[:, 1])),
+        "gt_sha256": sha256_file(gt),
+        **source,
+    }
+    _write_json(gt.with_name("import.json"), record)
+    return record
+
+
 # --------------------------------------------------------------------------- tracks.json
 
 
@@ -310,27 +449,32 @@ def tracks_to_mot_rows(
     height: int,
     start_frame: int = 0,
     end_frame: int | None = None,
-    include_all_roles: bool = False,
     observed_only: bool = False,
-) -> list[tuple]:
-    """MOT rows for tracks in ``[start_frame, end_frame]``; MOT id = track_id + 1."""
-    rows = []
+) -> tuple[list[tuple], Counter]:
+    """MOT rows for tracks in ``[start_frame, end_frame]``, and how many boxes each role has.
+
+    MOT id = track_id + 1. A track whose role is unknown is written as a player.
+    """
+    rows, roles = [], Counter()
     for frame in artifact["frames"]:
         index = frame["frame_index"]
         if index < start_frame or (end_frame is not None and index > end_frame):
             continue
         for track in frame.get("tracks", []):
-            if not keep_track(track, include_all_roles, observed_only):
+            if not keep_track(track, include_all_roles=True, observed_only=observed_only):
                 continue
             x1, y1, x2, y2 = (float(value) for value in track["bbox_xyxy"])
             x1, x2 = max(0.0, x1), min(float(width), x2)
             y1, y2 = max(0.0, y1), min(float(height), y2)
             if x2 <= x1 or y2 <= y1:
                 continue
+            role = track.get("role") or "unknown"
+            roles[role] += 1
+            mot_class = MOT_REFEREE_CLASS if role == "referee" else MOT_PLAYER_CLASS
             rows.append(
-                (index + 1, track["track_id"] + 1, x1, y1, x2 - x1, y2 - y1, 1, MOT_PLAYER_CLASS, 1)
+                (index + 1, track["track_id"] + 1, x1, y1, x2 - x1, y2 - y1, 1, mot_class, 1)
             )
-    return rows
+    return rows, roles
 
 
 # --------------------------------------------------------------------------- frame selection
@@ -381,7 +525,7 @@ def _select_range(times, signatures, chosen, min_gap_s, count):
         pick = int(in_window[order[0]])
         picks.append(pick)
         if signatures is not None:
-            chosen.append(signatures[pick])
+            chosen.append(signatures[pick].astype(np.float32))
         last = times[pick]
         low = int(following[pick])
     return picks
@@ -440,42 +584,50 @@ class VideoScan:
     thumbnails: np.ndarray
 
 
+def open_film(video: Path):
+    """``VideoReader`` for a whole film, with the same frames, times and pictures, but faster."""
+    from tracking.config import DecodeConfig
+    from tracking.decode import VideoReader
+
+    class Reader(VideoReader):
+        def _decode(self):
+            # Decode several frames at once: without this, a scan of 1080p film takes ages.
+            self.stream.thread_type = "AUTO"
+            return super()._decode()
+
+    return Reader(video, DecodeConfig())
+
+
 def _decoded_frames(video: Path):
-    """Yield ``(frame_index, timestamp_s, frame, (width, height, fps))``.
+    """Yield ``(frame_index, timestamp_s, frame, reader)`` with VideoReader's numbers and times.
 
-    Indices and timestamps follow tracking/decode.py exactly: enumerate every decoded frame
-    from 0, timestamps relative to the first decoded frame.
+    The frames aren't converted to pictures yet: that takes longer than decoding, and most frames
+    are only looked at as a thumbnail. ``_picture`` does it.
     """
-    import av
+    with open_film(video) as reader:
+        for index, frame in reader.frames:
+            if (frame.width, frame.height) != reader.stored_size:
+                raise ValueError(f"Frame dimensions change within {video}; transcode it first")
+            timestamp = index / reader.metadata.fps if frame.time is None else frame.time
+            yield index, timestamp, frame, reader
 
-    with av.open(str(video)) as container:
-        if not container.streams.video:
-            raise ValueError(f"No video stream in {video}")
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        rate = stream.average_rate or stream.guessed_rate
-        if rate is None:
-            raise ValueError("Video has no usable frame rate; transcode it first")
-        fps = float(rate)
-        origin = None
-        for index, frame in enumerate(container.decode(stream)):
-            timestamp = frame.time
-            if timestamp is None:
-                timestamp = (origin or 0.0) + index / fps
-            if origin is None:
-                origin = timestamp
-            yield index, timestamp - origin, frame, (stream.width, stream.height, fps)
+
+def _picture(frame, turn: int | None) -> np.ndarray:
+    """The upright BGR picture, as VideoReader gives it. ``turn`` is the reader's."""
+    import cv2
+
+    image = frame.to_ndarray(format="bgr24")
+    return image if turn is None else cv2.rotate(image, turn)
 
 
 def scan_video(
     video: Path, start_s: float = 0.0, end_s: float | None = None, step: int = 1
 ) -> VideoScan:
     indices, timestamps, thumbnails = [], [], []
-    width = height = 0
-    fps = 0.0
     decoded = 0
     width_px, height_px = THUMBNAIL_SIZE
-    for index, timestamp, frame, (width, height, fps) in _decoded_frames(video):
+    for index, timestamp, frame, reader in _decoded_frames(video):
+        metadata = reader.metadata
         if end_s is not None and timestamp >= end_s:
             break
         decoded = index + 1
@@ -486,13 +638,13 @@ def scan_video(
         )
         indices.append(index)
         timestamps.append(timestamp)
-        thumbnails.append(thumbnail.astype(np.float32))
+        thumbnails.append(thumbnail)
     if not indices:
         raise ValueError(f"No frames of {video} fall in [{start_s}, {end_s})")
     return VideoScan(
-        width,
-        height,
-        fps,
+        metadata.width,
+        metadata.height,
+        metadata.fps,
         decoded,
         np.asarray(indices),
         np.asarray(timestamps),
@@ -512,11 +664,11 @@ def write_frames(
     directory.mkdir(parents=True, exist_ok=True)
     written = []
     position = 0
-    for index, timestamp, frame, _ in _decoded_frames(video):
+    for index, timestamp, frame, reader in _decoded_frames(video):
         if index != wanted[position]:
             continue
         name = frame_stem(group_id, index) + ".jpg"
-        image = frame.to_ndarray(format="bgr24")
+        image = _picture(frame, reader.turn)
         if not cv2.imwrite(str(directory / name), image, [cv2.IMWRITE_JPEG_QUALITY, quality]):
             raise OSError(f"Could not write {directory / name}")
         written.append({"frame_index": index, "timestamp_s": round(timestamp, 6), "image": name})
@@ -669,28 +821,22 @@ def sample(
     jpeg_quality: int = 95,
     overwrite: bool = False,
     density_gaps: Sequence[float] = (4.0, 2.0, 1.0),
-    group_registry: dict[str, dict] | None = None,
+    footage: Footage | None = None,
 ) -> dict:
     """Select frames, write images and pre-labels, and package them for annotation.
 
-    ``start_s``/``end_s`` default to the group's registered span (evalsets/groups.yaml), or
-    to the whole video for an unregistered group.
+    ``start_s``/``end_s`` default to the group's registered span (evalsets/groups.yaml).
     """
-    check_group_id(group_id)
     video, out = Path(video).resolve(), Path(out).resolve()
-    registry = load_group_registry() if group_registry is None else group_registry
-    entry = registry.get(group_id) or {}
-    if start_s is None:
-        start_s = float(entry.get("start_s") or 0.0)
-    if end_s is None and entry.get("end_s") is not None:
-        end_s = float(entry["end_s"])
     video_sha256 = sha256_file(video)
-    check_registered_span(
-        group_id,
-        video_sha256,
-        [(q[0], q[1]) for q in quotas] if quotas else [(start_s, end_s)],
-        registry,
-    )
+    # The group's times as this file shows them, which matters if it is a copy or a cut.
+    group = check_sampling(video_sha256, group_id, [], footage)
+    start_s = group.start_s if start_s is None else start_s
+    end_s = group.end_s if end_s is None else end_s
+    if quotas:
+        quotas = [(start, group.end_s if end is None else end, n) for start, end, n in quotas]
+    spans = [(start, end) for start, end, _ in quotas] if quotas else [(start_s, end_s)]
+    check_sampling(video_sha256, group_id, spans, footage)
     images_dir, labels_dir = out / "images", out / "labels"
     if not overwrite and any(path.exists() and any(path.iterdir())
                              for path in (images_dir, labels_dir)):
@@ -701,9 +847,9 @@ def sample(
             for stale in directory.iterdir():
                 if stale.is_file():
                     stale.unlink()
-    scan_start = min([start_s, *(q[0] for q in quotas or [])])
-    scan_ends = [end_s, *(q[1] for q in quotas or [])] if quotas else [end_s]
-    scan_end = None if any(end is None for end in scan_ends) else max(scan_ends)
+    scan_start = min([start_s, *(start for start, _ in spans)])
+    scan_ends = [end_s, *(end for _, end in spans)]
+    scan_end = None if None in scan_ends else max(scan_ends)
     scan = scan_video(video, scan_start, scan_end, candidate_step)
     ranges = list(quotas) if quotas else [(start_s, end_s, max_frames)]
     picks = plan_samples(scan.timestamps, min_gap_s, scan.thumbnails, ranges)
@@ -755,16 +901,12 @@ def sample(
     in_range = scan.timestamps >= start_s
     if end_s is not None:
         in_range &= scan.timestamps < end_s
-    try:
-        quarantined = group_id in load_quarantine()
-    except (OSError, ValueError):
-        quarantined = None
     batch = {
         "kind": "labeling_batch",
         "batch_version": 1,
         "created_utc": _utc_now(),
         "group_id": group_id,
-        "quarantined": quarantined,
+        "quarantined": group.held_out,
         "video": {
             "path": str(video),
             "sha256": video_sha256,
@@ -819,8 +961,9 @@ class TeacherSettings:
     fused WBF-style: a box seen in fewer passes scores lower. COCO `person` also fires on
     every spectator, coach and bench player, so a fused box is only kept with on-court
     evidence: players-v1 (trained on game footage) also sees it at >= support_conf, or it is
-    very confident and its feet are inside the court polygon (fixed cameras only). Roles come
-    from players-v1's player vs referee confidence on the matching box.
+    very confident and its feet are inside a court polygon. A polygon fits only a camera that
+    never moves, and all of ours pan, so the command has no option for one. Roles come from
+    players-v1's player vs referee confidence on the matching box.
     """
 
     person_weights: Path = TRACKING_DIR / "weights" / "stock" / "yolo26x.pt"
@@ -1096,9 +1239,11 @@ def teacher(
     settings: TeacherSettings | None = None,
     court: Path | None = None,
     models: TeacherModels | None = None,
+    classes: Sequence[str] = TEACHER_CLASSES,
 ) -> dict:
     """Re-label an existing batch's frames (same images, same split) with the teacher.
 
+    ``classes`` without basketball leaves the ball out, for film where nobody will mark it.
     Writes ``out/`` as a batch-2 labeling batch: images (copied), labels, prelabels.jsonl
     (every box with its score, role evidence and review flags), review.csv (frames by review
     priority), batch.json (status pseudo-label) and the CVAT/Roboflow packages.
@@ -1108,6 +1253,8 @@ def teacher(
     import cv2
 
     settings = settings or TeacherSettings()
+    if tuple(classes) not in (LABEL_CLASSES, TEACHER_CLASSES):
+        raise ValueError(f"Classes must be {LABEL_CLASSES} or {TEACHER_CLASSES}, not {classes}")
     batch, out = Path(batch).resolve(), Path(out).resolve()
     if out == batch:
         raise ValueError("Write the teacher batch to a new folder; never overwrite a batch")
@@ -1131,6 +1278,8 @@ def teacher(
             if image is None or image.shape[:2] != (height, width):
                 raise ValueError(f"{image_path} is unreadable or not {width}x{height}")
             person, ball, v1 = models(image)
+            if "basketball" not in classes:
+                ball = ball[:0]
             result = teacher_frame(person, ball, v1, width, height, settings, gate)
             shutil.copy2(image_path, out / "images" / frame["image"])
             rows = np.asarray([[b["cls"], *b["xyxy"]] for b in result["boxes"]],
@@ -1146,9 +1295,9 @@ def teacher(
     review_rows.sort(key=lambda row: (-row[0], row[1]))
     lines = ["rank,image,review_score,persons,referees,balls,flags"]
     for rank, (score, image, result) in enumerate(review_rows, 1):
-        classes = Counter(box["cls"] for box in result["boxes"])
+        counts = Counter(box["cls"] for box in result["boxes"])
         flags = ";".join(f"{k}={v}" for k, v in sorted(result["review_flags"].items()))
-        lines.append(f"{rank},{image},{score},{result['persons']},{classes[1]},{classes[2]},"
+        lines.append(f"{rank},{image},{score},{result['persons']},{counts[1]},{counts[2]},"
                      f"{flags}")
     (out / "review.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     flag_totals = Counter()
@@ -1174,34 +1323,85 @@ def teacher(
         "source_batch": str(batch),
         "prelabel": prelabel,
     }
-    result["packages"] = write_annotation_packages(out, TEACHER_CLASSES)
+    result["packages"] = write_annotation_packages(out, classes)
     _write_json(out / "batch.json", result)
     return result
 
 
-def midpoints(batch: Path, video: Path, out: Path, group_registry=None) -> dict:
+def select(batch: Path, out: Path, top: int) -> dict:
+    """A smaller batch with the ``top`` most doubtful frames of a teacher batch (review.csv).
+
+    For training groups only: a held-out set of nothing but hard frames would make every model
+    look worse than it is.
+    """
+    import shutil
+
+    batch, out = Path(batch).resolve(), Path(out).resolve()
+    source = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
+    if source["group_id"] in load_quarantine():
+        raise ValueError(f"{source['group_id']} is held out: label all of its frames, because "
+                         f"scores on the hardest ones alone would be too low")
+    header, *ranked = (batch / "review.csv").read_text(encoding="utf-8").splitlines()
+    if not 0 < top <= len(ranked):
+        raise ValueError(f"{batch} has {len(ranked)} frames, so top must be 1 to {len(ranked)}")
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty")
+    ranked = ranked[:top]
+    chosen = {line.split(",")[1] for line in ranked}
+    frames = [frame for frame in source["frames"] if frame["image"] in chosen]
+    for directory in ("images", "labels"):
+        (out / directory).mkdir(parents=True, exist_ok=True)
+    for name in chosen:
+        shutil.copy2(batch / "images" / name, out / "images" / name)
+        label = f"{Path(name).stem}.txt"
+        shutil.copy2(batch / "labels" / label, out / "labels" / label)
+    prelabels = (batch / "prelabels.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
+    (out / "prelabels.jsonl").write_text(
+        "".join(line for line in prelabels if json.loads(line)["image"] in chosen),
+        encoding="utf-8",
+    )
+    (out / "review.csv").write_text("\n".join([header, *ranked]) + "\n", encoding="utf-8")
+    result = {
+        **source,
+        "created_utc": _utc_now(),
+        "source_batch": str(batch),
+        "selection": {"heuristic": f"the most doubtful frames of {batch} by review.csv",
+                      "selected": len(frames), "of": len(source["frames"])},
+        "frames": frames,
+    }
+    names = yaml.safe_load((batch / "data.yaml").read_text(encoding="utf-8"))["names"]
+    result["packages"] = write_annotation_packages(out, names)
+    _write_json(out / "batch.json", result)
+    return result
+
+
+def midpoints(
+    batch: Path, out: Path, video: Path | None = None, footage: Footage | None = None
+) -> dict:
     """Unlabeled frames halfway between each pair of a batch's frames (training only).
 
     Doubles a sparse training group's density (4 s -> ~2 s spacing) without touching the
-    original batch; label them with ``teacher``. Refuses quarantined groups.
+    original batch; label them with ``teacher``. Refuses held-out groups. ``video`` defaults to
+    the path in batch.json.
     """
     batch, out = Path(batch).resolve(), Path(out).resolve()
     source = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
-    group_id = check_group_id(source["group_id"])
-    if group_id in load_quarantine():
-        raise ValueError(f"{group_id} is quarantined; extra frames are for training groups only")
-    video_sha256 = sha256_file(Path(video))
+    group_id = source["group_id"]
+    video = Path(video or source["video"]["path"])
+    video_sha256 = sha256_file(video)
     if video_sha256 != source["video"]["sha256"]:
         raise ValueError(f"{video} is not the batch's source video")
     indices = sorted(frame["frame_index"] for frame in source["frames"])
     wanted = sorted({(a + b) // 2 for a, b in pairwise(indices)} - set(indices))
-    fps = float(source["video"]["fps"])
-    registry = load_group_registry() if group_registry is None else group_registry
-    check_registered_span(group_id, video_sha256,
-                          [(wanted[0] / fps, (wanted[-1] + 1) / fps)], registry)
+    if not wanted:
+        raise ValueError(f"{batch} has no two frames with a frame between them")
+    # Every midpoint lies between two frames of the batch.
+    times = [frame["timestamp_s"] for frame in source["frames"]]
+    if check_sampling(video_sha256, group_id, [(min(times), max(times))], footage).held_out:
+        raise ValueError(f"{group_id} is held out; extra frames are for training groups only")
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} is not empty")
-    frames = write_frames(Path(video), wanted, out / "images", group_id)
+    frames = write_frames(video, wanted, out / "images", group_id)
     (out / "labels").mkdir(parents=True, exist_ok=True)
     for frame in frames:
         (out / "labels" / f"{Path(frame['image']).stem}.txt").write_text("", encoding="utf-8")
@@ -1221,16 +1421,116 @@ def midpoints(batch: Path, video: Path, out: Path, group_registry=None) -> dict:
     return result
 
 
-# --------------------------------------------------------------------------- export-tracks
+# --------------------------------------------------------------------------- clip
 
 
-def _video_size(video: Path) -> tuple[int, int, float]:
+def _packets(film, stream, start_s: float, end_s: float) -> list:
+    """The stored pictures that show ``start_s`` to ``end_s``, from a keyframe on, in file order.
+
+    A picture can be stored before others that are shown earlier (B-frames), so neither end can
+    be cut at a time. At the start, pictures shown before the keyframe go. At the end, a few more
+    come along, until no picture shown earlier is missing.
+    """
+    reorder_s = 1.0  # far more than any encoder moves a picture ahead of its time
+    film.seek(max(0, round((start_s - reorder_s) / stream.time_base)), stream=stream)
+    packets = []
+    for packet in film.demux(stream):
+        if packet.pts is None or packet.dts * stream.time_base >= end_s + reorder_s:
+            break
+        if packet.is_keyframe and packet.pts * stream.time_base <= start_s:
+            packets = []
+        packets.append(packet)
+    packets = [packet for packet in packets if packet.pts >= packets[0].pts]
+    shown = sorted(packet.pts for packet in packets)
+    last_wanted = max(pts for pts in shown if pts * stream.time_base < end_s)
+    latest = shown[0]
+    for count, packet in enumerate(packets, 1):
+        latest = max(latest, packet.pts)
+        if latest >= last_wanted and latest == shown[count - 1]:
+            return packets[:count]
+    raise ValueError(f"The film can't be cut near {end_s:g} s; choose another end")
+
+
+def _check_clip(clip_path: Path, video: Path, at_s: float, frames: int) -> float:
+    """Compare every picture and time of the clip with the film. Returns when the clip ends."""
+    with open_film(clip_path) as cut, open_film(video) as film:
+        film.container.seek(max(0, round(at_s / film.stream.time_base)), stream=film.stream)
+        shown = (frame for frame in film.container.decode(film.stream)
+                 if frame.time >= at_s - 1e-6)
+        count = 0
+        for frame, original in zip(cut, shown):
+            moved = abs(original.time - at_s - frame.timestamp_s) > 1e-4
+            if moved or not np.array_equal(frame.image, _picture(original, film.turn)):
+                raise ValueError(f"Frame {count} of the clip is not the film's; cut elsewhere")
+            count += 1
+        if count != frames:
+            raise ValueError(f"The clip shows {count} frames, but {frames} were cut")
+        return frame.timestamp_s + 1 / cut.metadata.fps
+
+
+def clip(
+    video: Path,
+    group_id: str,
+    start_s: float,
+    end_s: float,
+    out: Path,
+    footage: Footage | None = None,
+) -> dict:
+    """Cut a stretch out of a film without re-encoding, and prove that it shows the same.
+
+    A film can only be cut where it stores a whole picture (a keyframe), so the clip begins at
+    the last one at or before ``start_s``. Its own times start at 0, and it has no sound.
+    ``same_footage`` in the result is the line that registers it in evalsets/groups.yaml.
+    """
     import av
 
-    with av.open(str(video)) as container:
-        stream = container.streams.video[0]
-        rate = stream.average_rate or stream.guessed_rate
-        return stream.width, stream.height, float(rate) if rate else 0.0
+    video, out = Path(video).resolve(), Path(out).resolve()
+    if out.exists():
+        raise FileExistsError(f"{out} already exists")
+    video_sha256 = sha256_file(video)
+    check_sampling(video_sha256, group_id, [(start_s, end_s)], footage)
+    with av.open(str(video)) as film:
+        stream = film.streams.video[0]
+        packets = _packets(film, stream, start_s, end_s)
+        first = packets[0].pts
+        frame_ticks = round(1 / (stream.average_rate * stream.time_base))
+        if len(packets) > 1:
+            # Close the gap that pictures dropped after the keyframe leave: it would count as film.
+            packets[0].dts = max(packets[0].dts, packets[1].dts - frame_ticks)
+        at_s = float(first * stream.time_base)
+        after_s = float((max(packet.pts for packet in packets) + 1) * stream.time_base)
+        # Again, because the clip may begin earlier and end later than asked for.
+        check_sampling(video_sha256, group_id, [(at_s, after_s)], footage)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with av.open(str(out), "w") as container:
+            target = container.add_stream_from_template(stream)
+            for packet in packets:
+                packet.pts -= first
+                packet.dts -= first
+                # The film may not say how long a picture is shown. Without it the last one gets
+                # no time, and the clip's frame rate comes out too high.
+                packet.duration = packet.duration or frame_ticks
+                packet.stream = target
+                container.mux(packet)
+    try:
+        length = _check_clip(out, video, at_s, len(packets))
+    except Exception:
+        out.unlink()
+        raise
+    clip_sha256 = sha256_file(out)
+    return {
+        "clip": str(out),
+        "group_id": group_id,
+        "frames": len(packets),
+        "film_start_s": round(at_s, 6),
+        "film_end_s": round(at_s + length, 6),
+        "checked": "every picture and time equals the film's",
+        "same_footage": f"- {{video_sha256: {clip_sha256}, start_s: 0.0, "
+                        f"end_s: {length:.6f}, of: {video_sha256}, at_s: {at_s:.6f}}}",
+    }
+
+
+# --------------------------------------------------------------------------- export-tracks
 
 
 def export_tracks(
@@ -1240,7 +1540,6 @@ def export_tracks(
     video: Path | None = None,
     start_frame: int = 0,
     end_frame: int | None = None,
-    include_all_roles: bool = False,
     observed_only: bool = False,
 ) -> dict:
     """tracks.json -> MOT gt.txt seed + CVAT "MOT 1.1" zip, for correction rather than drawing."""
@@ -1249,11 +1548,17 @@ def export_tracks(
     artifact = load_tracks(tracks)
     meta = artifact.get("video") or {}
     width, height, fps = meta.get("width"), meta.get("height"), meta.get("fps")
+    video_sha256 = (artifact.get("provenance") or {}).get("video_sha256")
     if video is not None:
-        video_width, video_height, video_fps = _video_size(video)
-        if width and (width, height) != (video_width, video_height):
+        given_sha256 = sha256_file(video)
+        if video_sha256 not in (None, given_sha256):
+            raise ValueError(f"{tracks} was not made from {video}")
+        video_sha256 = given_sha256
+        with open_film(video) as reader:
+            shown = reader.metadata
+        if width and (width, height) != (shown.width, shown.height):
             raise ValueError("tracks.json frame size does not match the video")
-        width, height, fps = video_width, video_height, fps or video_fps
+        width, height, fps = shown.width, shown.height, fps or shown.fps
     if not width or not height:
         raise ValueError("Frame size unknown: tracks.json has no video block; pass the video")
     frame_indices = [
@@ -1264,8 +1569,8 @@ def export_tracks(
     ]
     if not frame_indices:
         raise ValueError("No tracks.json frames fall in the requested range")
-    rows = tracks_to_mot_rows(
-        artifact, width, height, start_frame, end_frame, include_all_roles, observed_only
+    rows, roles = tracks_to_mot_rows(
+        artifact, width, height, start_frame, end_frame, observed_only
     )
     gt_path = out / "gt" / "gt.txt"
     write_mot(gt_path, rows)
@@ -1290,6 +1595,7 @@ def export_tracks(
         "tracks_sha256": sha256_file(tracks),
         "tracks_schema_version": artifact.get("schema_version"),
         "video": str(Path(video).resolve()) if video else None,
+        "video_sha256": video_sha256,
         "width": width,
         "height": height,
         "fps": fps,
@@ -1298,7 +1604,7 @@ def export_tracks(
         "frame_stride": strides.most_common(1)[0][0] if strides else 1,
         "rows": len(rows),
         "ids": len({row[1] for row in rows}),
-        "role_filter": "all" if include_all_roles else "player-or-unset",
+        "roles": dict(roles),
         "observed_only": observed_only,
         "gt_sha256": sha256_file(gt_path),
     }
@@ -1313,15 +1619,47 @@ def _zip_text(archive: zipfile.ZipFile, name: str) -> str:
     return archive.read(name).decode("utf-8-sig")
 
 
+def _label_targets(labels: Sequence[str], known: Sequence[str], drop: Sequence[str]) -> list:
+    """For each label of an export its index in ``known``, or None if it is to be dropped."""
+    unknown = [label for label in labels if label not in known and label not in drop]
+    if unknown:
+        raise ValueError(f"Labels {unknown} are not in {known}; rename them or --drop-label")
+    return [None if label in drop else known.index(label) for label in labels]
+
+
+NOT_CORRECTED = "The export equals the model's suggestions everywhere, so nobody corrected it"
+
+
+def _same_boxes(a: np.ndarray, b: np.ndarray, tolerance: float = 5e-4) -> bool:
+    """Whether two label sets are equal in any order. CVAT's rounding moves a box a little."""
+    if len(a) != len(b):
+        return False
+    close = (np.abs(a[:, None] - b[None]) <= tolerance).all(axis=2)
+    return bool(close.any(axis=1).all() and close.any(axis=0).all())
+
+
+def _tracks_text(rows: np.ndarray) -> str:
+    """Equal for equal tracks, whatever their ids are: CVAT numbers them anew."""
+    numbers: dict = {}
+    ordered = sorted([f, *(round(v, 2) for v in box), k, i] for f, i, *box, _, k, _ in rows)
+    return format_mot_rows(
+        (f, numbers.setdefault(i, len(numbers) + 1), x, y, w, h, 1, k, 1)
+        for f, x, y, w, h, k, i in ordered
+    )
+
+
 def import_cvat_yolo(
-    zip_path: Path,
-    out: Path,
-    images: Path | None = None,
-    group_id: str | None = None,
-    drop_labels: Sequence[str] = (),
+    zip_path: Path, out: Path, group_id: str, batch: Path, drop_labels: Sequence[str] = ()
 ) -> dict:
-    """CVAT "YOLO 1.1" (or Ultralytics YOLO) export -> ``out/labels`` with canonical ids."""
-    out = Path(out).resolve()
+    """CVAT "YOLO 1.1" (or Ultralytics YOLO) export -> ``out/labels`` with canonical ids.
+
+    ``batch`` is the folder the images were taken from: each needs one label file, and labels that
+    all equal the batch's own are refused.
+    """
+    batch = Path(batch).resolve()
+    batch_group = json.loads((batch / "batch.json").read_text(encoding="utf-8"))["group_id"]
+    if batch_group != group_id:
+        raise ValueError(f"{batch} is of group {batch_group}, not {group_id}")
     with zipfile.ZipFile(zip_path) as archive:
         members = archive.namelist()
         if "obj.names" in members:
@@ -1332,65 +1670,71 @@ def import_cvat_yolo(
             names = [raw[k] for k in sorted(raw)] if isinstance(raw, dict) else list(raw)
         else:
             raise ValueError("Export has neither obj.names nor data.yaml")
-        unknown = [n for n in names if n not in CLASS_NAMES and n not in drop_labels]
-        if unknown:
-            raise ValueError(f"Labels {unknown} are not canonical; rename them or --drop-label")
-        remap = {i: (CLASS_NAMES.index(n) if n in CLASS_NAMES else None)
-                 for i, n in enumerate(names)}
+        targets = _label_targets(names, CLASS_NAMES, drop_labels)
         label_members = [
             m for m in members
             if m.endswith(".txt") and (
                 re.match(r"(.*/)?obj_[^/]*_data/[^/]+\.txt$", m) or "labels/" in m
             )
         ]
-        out_labels = out / "labels"
-        out_labels.mkdir(parents=True, exist_ok=True)
-        counts: Counter = Counter()
-        stems = set()
+        rows: dict[str, np.ndarray] = {}
+        dropped = 0
         for member in sorted(label_members):
             stem = Path(member).stem
-            group, _ = parse_frame_stem(stem)
-            if group_id is not None and group != group_id:
-                raise ValueError(f"{member} belongs to group {group}, expected {group_id}")
-            if stem in stems:
+            if stem in rows:
                 raise ValueError(f"Duplicate label file for {stem}")
-            stems.add(stem)
-            rows = parse_yolo_text(_zip_text(archive, member), member)
-            lines = []
-            for class_id, cx, cy, w, h in rows:
-                if int(class_id) not in remap:
+            kept = []
+            for class_id, *box in parse_yolo_text(_zip_text(archive, member), member):
+                if class_id >= len(names):
                     raise ValueError(f"{member}: class {int(class_id)} not in the export names")
-                target = remap[int(class_id)]
+                target = targets[int(class_id)]
                 if target is None:
-                    counts["dropped"] += 1
-                    continue
-                counts[CLASS_NAMES[target]] += 1
-                lines.append(f"{target} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}\n")
-            (out_labels / f"{stem}.txt").write_text("".join(lines), encoding="utf-8")
-    if images is not None:
-        image_stems = {p.stem for p in Path(images).iterdir() if p.suffix in IMAGE_SUFFIXES}
-        missing, orphans = sorted(image_stems - stems), sorted(stems - image_stems)
-        if missing or orphans:
-            raise ValueError(f"Images without labels: {missing[:5]}; labels without images: "
-                             f"{orphans[:5]}")
-    summary = {
-        "kind": "cvat_import",
-        "format": "yolo",
-        "status": "corrected",
-        "created_utc": _utc_now(),
-        "source_zip": str(Path(zip_path).resolve()),
-        "source_zip_sha256": sha256_file(Path(zip_path)),
-        "export_names": names,
-        "label_files": len(stems),
-        "boxes": dict(counts),
-    }
-    _write_json(out / "import.json", summary)
-    return summary
+                    dropped += 1
+                else:
+                    kept.append([target, *box])
+            rows[stem] = np.asarray(kept, dtype=float).reshape(-1, 5)
+    images = {p.stem for p in (batch / "images").iterdir() if p.suffix in IMAGE_SUFFIXES}
+    missing, orphans = sorted(images - set(rows)), sorted(set(rows) - images)
+    if missing or orphans:
+        raise ValueError(f"Images without labels: {missing[:5]}; labels without images: "
+                         f"{orphans[:5]}")
+    if all(
+        _same_boxes(boxes, parse_yolo_text(
+            (batch / "labels" / f"{stem}.txt").read_text(encoding="utf-8"), stem))
+        for stem, boxes in rows.items()
+    ):
+        raise ValueError(NOT_CORRECTED)
+    _check_not_reviewed(Path(out) / "import.json")
+    return write_corrected_labels(
+        out,
+        rows,
+        kind="cvat_import",
+        names=[name for name, target in zip(names, targets) if target is not None],
+        group_id=group_id,
+        source={
+            "batch": str(batch),
+            "source_zip": str(Path(zip_path).resolve()),
+            "source_zip_sha256": sha256_file(zip_path),
+            "boxes_dropped": dropped,
+        },
+    )
 
 
-def import_cvat_mot(zip_path: Path, out: Path, label: str = "player") -> dict:
-    """CVAT "MOT 1.1" export -> our gt.txt (class 1 = player; other labels dropped)."""
-    out = Path(out).resolve()
+def import_cvat_mot(
+    zip_path: Path, out: Path, group_id: str, seed: Path, drop_labels: Sequence[str] = ()
+) -> dict:
+    """CVAT "MOT 1.1" export -> our gt.txt (class 1 = player, 2 = referee).
+
+    ``seed`` is the ``export-tracks`` folder that was corrected. It says which film and frames
+    the tracks are of, and tracks that all equal the seed's are refused.
+    """
+    seed = Path(seed).resolve()
+    seeded = json.loads((seed / "seed.json").read_text(encoding="utf-8"))
+    if seeded["group_id"] != group_id:
+        raise ValueError(f"{seed} is of group {seeded['group_id']}, not {group_id}")
+    if not seeded.get("video_sha256"):
+        raise ValueError(f"{seed} doesn't say which film it is of; run export-tracks again with "
+                         f"--video")
     with zipfile.ZipFile(zip_path) as archive:
         members = archive.namelist()
         gt_name = next((m for m in members if m.endswith("gt/gt.txt") or m == "gt.txt"), None)
@@ -1402,27 +1746,31 @@ def import_cvat_mot(zip_path: Path, out: Path, label: str = "player") -> dict:
             if labels_name in members else list(MOT_LABELS)
         )
         rows = parse_mot_text(_zip_text(archive, gt_name), gt_name)
-    if label not in labels:
-        raise ValueError(f"Label {label!r} not in the export's labels {labels}")
-    wanted = labels.index(label) + 1
-    kept = rows[rows[:, 7] == wanted]
-    kept[:, 7] = MOT_PLAYER_CLASS
-    write_mot(out, kept.tolist())
-    summary = {
-        "kind": "cvat_import",
-        "format": "mot",
-        "status": "corrected",
-        "created_utc": _utc_now(),
-        "source_zip": str(Path(zip_path).resolve()),
-        "source_zip_sha256": sha256_file(Path(zip_path)),
-        "labels": labels,
-        "rows_kept": len(kept),
-        "rows_dropped": int(len(rows) - len(kept)),
-        "ids": len(np.unique(kept[:, 1])) if len(kept) else 0,
-        "gt_sha256": sha256_file(out),
-    }
-    _write_json(out.with_name("import.json"), summary)
-    return summary
+    targets = _label_targets(labels, MOT_LABELS, drop_labels)
+    kept = []
+    for row in rows:
+        if not 1 <= row[7] <= len(labels):
+            raise ValueError(f"{gt_name}: class {row[7]:g} is not in the labels {labels}")
+        target = targets[int(row[7]) - 1]
+        if target is not None:
+            kept.append([*row[:7], target + 1, row[8]])
+    if _tracks_text(kept) == _tracks_text(read_mot(seed / "gt" / "gt.txt")):
+        raise ValueError(NOT_CORRECTED)
+    _check_not_reviewed(Path(out).with_name("import.json"))
+    return write_corrected_tracks(
+        out,
+        kept,
+        kind="cvat_import",
+        group_id=group_id,
+        video_sha256=seeded["video_sha256"],
+        frame_range=seeded["frame_range"],
+        source={
+            "seed": str(seed),
+            "source_zip": str(Path(zip_path).resolve()),
+            "source_zip_sha256": sha256_file(zip_path),
+            "boxes_dropped": len(rows) - len(kept),
+        },
+    )
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1459,6 +1807,38 @@ def main(argv: Sequence[str] | None = None):
     sample_cmd.add_argument("--jpeg-quality", type=int, default=95)
     sample_cmd.add_argument("--overwrite", action="store_true")
 
+    teacher_cmd = commands.add_parser(
+        "teacher", help="Label a batch's frames again with bigger models (needs a GPU)"
+    )
+    teacher_cmd.add_argument("--batch", type=Path, required=True)
+    teacher_cmd.add_argument("--out", type=Path, required=True, help="A new folder")
+    teacher_cmd.add_argument("--classes", type=lambda text: tuple(text.split(",")),
+                             default=TEACHER_CLASSES,
+                             help="player,referee leaves the ball out. Default: with the ball")
+    teacher_cmd.add_argument("--device", default=TeacherSettings.device)
+
+    select_cmd = commands.add_parser(
+        "select", help="A smaller batch with the most doubtful frames of a teacher batch"
+    )
+    select_cmd.add_argument("--batch", type=Path, required=True)
+    select_cmd.add_argument("--top", type=int, required=True, help="How many frames")
+    select_cmd.add_argument("--out", type=Path, required=True, help="A new folder")
+
+    midpoints_cmd = commands.add_parser(
+        "midpoints", help="More frames for a training batch, halfway between its own"
+    )
+    midpoints_cmd.add_argument("--batch", type=Path, required=True)
+    midpoints_cmd.add_argument("--out", type=Path, required=True, help="A new folder")
+    midpoints_cmd.add_argument("--video", type=Path, help="Default: the path in batch.json")
+
+    clip_cmd = commands.add_parser("clip", help="Cut a stretch of film without re-encoding it")
+    clip_cmd.add_argument("--video", type=Path, required=True)
+    clip_cmd.add_argument("--group", required=True)
+    clip_cmd.add_argument("--start-s", type=float, required=True,
+                          help="The clip begins at the keyframe at or before this")
+    clip_cmd.add_argument("--end-s", type=float, required=True)
+    clip_cmd.add_argument("--out", type=Path, required=True, help="A new .mp4 file")
+
     export_cmd = commands.add_parser("export-tracks", help="tracks.json -> MOT GT seed")
     export_cmd.add_argument("--tracks", type=Path, required=True)
     export_cmd.add_argument("--out", type=Path, required=True)
@@ -1466,7 +1846,6 @@ def main(argv: Sequence[str] | None = None):
     export_cmd.add_argument("--video", type=Path)
     export_cmd.add_argument("--start-frame", type=int, default=0)
     export_cmd.add_argument("--end-frame", type=int)
-    export_cmd.add_argument("--all-roles", action="store_true")
     export_cmd.add_argument("--observed-only", action="store_true")
 
     import_cmd = commands.add_parser("import-cvat", help="Corrected CVAT export -> conventions")
@@ -1474,12 +1853,18 @@ def main(argv: Sequence[str] | None = None):
     import_cmd.add_argument("--zip", type=Path, required=True)
     import_cmd.add_argument("--out", type=Path, required=True,
                             help="yolo: output directory; mot: path of gt.txt to write")
-    import_cmd.add_argument("--images", type=Path, help="yolo: check one label per image")
-    import_cmd.add_argument("--group", help="yolo: require this group id")
-    import_cmd.add_argument("--drop-label", action="append", default=[])
-    import_cmd.add_argument("--label", default="player", help="mot: label to keep as class 1")
+    import_cmd.add_argument("--group", required=True)
+    import_cmd.add_argument("--batch", type=Path, help="yolo: the batch that was corrected")
+    import_cmd.add_argument("--seed", type=Path,
+                            help="mot: the export-tracks folder that was corrected")
+    import_cmd.add_argument("--drop-label", action="append", default=[],
+                            help="A label of the export to leave out; repeatable")
 
     args = parser.parse_args(argv)
+    if args.command == "import-cvat":
+        needed = "batch" if args.format == "yolo" else "seed"
+        if getattr(args, needed) is None:
+            parser.error(f"--format {args.format} needs --{needed}")
     if args.command == "sample":
         detector = None if args.no_prelabel else Detector(
             args.weights, args.imgsz, args.conf, args.device
@@ -1489,17 +1874,31 @@ def main(argv: Sequence[str] | None = None):
             args.max_frames, args.quota, args.candidate_step, detector, args.jpeg_quality,
             args.overwrite,
         )
-        result = {key: value for key, value in result.items() if key != "frames"}
+    elif args.command == "teacher":
+        result = teacher(args.batch, args.out, TeacherSettings(device=args.device),
+                         classes=args.classes)
+    elif args.command == "select":
+        result = select(args.batch, args.out, args.top)
+    elif args.command == "midpoints":
+        result = midpoints(args.batch, args.out, args.video)
+    elif args.command == "clip":
+        result = clip(args.video, args.group, args.start_s, args.end_s, args.out)
     elif args.command == "export-tracks":
         result = export_tracks(
             args.tracks, args.out, args.group, args.video, args.start_frame, args.end_frame,
-            args.all_roles, args.observed_only,
+            args.observed_only,
         )
     elif args.format == "yolo":
-        result = import_cvat_yolo(args.zip, args.out, args.images, args.group, args.drop_label)
+        result = import_cvat_yolo(args.zip, args.out, args.group, args.batch, args.drop_label)
     else:
-        result = import_cvat_mot(args.zip, args.out, args.label)
+        result = import_cvat_mot(args.zip, args.out, args.group, args.seed, args.drop_label)
+    if isinstance(result.get("frames"), list):  # a batch's: one entry per picture
+        result = {**result, "frames": len(result["frames"])}
+    same_footage = result.pop("same_footage", None)
     print(json.dumps(result, indent=2))
+    if same_footage:
+        print("\nRegister the clip: add this line to same_footage in evalsets/groups.yaml\n"
+              f"  {same_footage}")
 
 
 if __name__ == "__main__":

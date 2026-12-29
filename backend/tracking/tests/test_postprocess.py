@@ -70,6 +70,17 @@ def test_role_is_a_confidence_weighted_vote_over_the_track_lifetime():
     assert votes == pytest.approx({"player": 7.5, "referee": 17.0})
 
 
+def test_filled_boxes_stay_in_the_picture():
+    # Blending 1920 with 1920 can round to 1920.0000000000002, and tracks.json refuses that.
+    config = PostprocessConfig(min_track_s=0, stitch_max_gap_s=0, interpolate_max_gap_s=2.0)
+    for gap in range(2, 31):
+        frames = empty_frames(gap + 1)
+        add_track(frames, 0, [0, gap], x0=1880, y=1080.0)
+        result = postprocess_tracks(frames, CLASSES, [], config)
+        boxes = {frame.tracks[0].bbox_xyxy for frame in result.frames}
+        assert boxes == {(1880.0, 980.0, 1920.0, 1080.0)}
+
+
 def test_interpolation_fills_short_gaps_only_and_marks_them_unobserved():
     frames = empty_frames(80)
     # A 5-frame gap (0.2 s) and a 40-frame gap (1.37 s between observations).

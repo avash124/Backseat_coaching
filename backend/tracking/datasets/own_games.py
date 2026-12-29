@@ -5,29 +5,33 @@ groups. Today there are two (g001-a, g002-a), and the honest test sets are the q
 eval groups scored by evaluate.py, not a split of this dataset. So this builder:
 
 - takes a spec file (YAML) listing inputs: one labeling batch each, with its group id, a
-  sampling weight, and label alternatives in priority order (the CVAT-corrected folder
-  first, the pre-labeled batch last). The first alternative that exists is used, so the
-  same spec rebuilds with corrected labels as soon as they are imported;
-- refuses quarantined groups, and any frame whose stem names a different group;
-- refuses uncorrected labels (prelabel / pseudo-label) unless `allow_pseudo_labels`.
+  sampling weight, and label alternatives in priority order (the corrected folder first,
+  the pre-labeled batch last). The first alternative that exists is used, so the same spec
+  rebuilds with corrected labels as soon as they are there;
+- asks `footage.check_frames` about every frame, by film, time and frame number, so held-out
+  film stays out under any name; refuses a frame whose stem names a different group;
+- refuses uncorrected labels (prelabel / pseudo-label) unless `allow_pseudo_labels`. Only
+  `labeling.corrected_import` decides what is corrected.
   Datasets built that way record it in `label_quality`, and registry.promote refuses
   weights trained on them;
-- holds out the LAST `val_fraction` of each group's frames (by time) as val, dropping
-  train frames within `val_guard_s` of that boundary. Val only selects best.pt and drives
-  early stopping; it is the same game as train, so its numbers are optimistic;
+- cuts each group's frames into `val_blocks` stretches of time and holds out the LAST
+  `val_fraction` of each as val, dropping train frames within `val_guard_s` of a val frame.
+  Val selects best.pt and the threshold; it is the same game as train, so its numbers are
+  optimistic;
 - oversamples by listing each train image `weight` times in train.txt (merge.py's
   convention), so a 50-frame game is not drowned out by a 600-frame one.
 
 Run from backend:
-    python -m tracking.datasets.own_games --spec tracking/train_requests/players_2game.yaml \
-        --destination ../datasets/own/players_2game_v1 [--allow-pseudo-labels]
+    python -m tracking.datasets.own_games --spec tracking/train_requests/shippable/dataset.yaml \
+        --destination ~/nextup-data/datasets/shippable-v1 [--allow-pseudo-labels]
 
-Spec paths resolve against backend/. Output: the common.py layout without a test split
+`python -m tracking.training recipe` does this and trains. Spec paths may start with `~`,
+relative ones resolve against backend/. Output: the common.py layout without a test split
 (`train.txt` + `val/`), and a dataset_manifest.json.
 """
 
 import argparse
-import json
+import hashlib
 import shutil
 from collections import Counter
 from pathlib import Path
@@ -48,13 +52,10 @@ from tracking.datasets.common import (
     worst_label_quality,
     write_manifest,
 )
-from tracking.datasets.own_footage import detect_label_quality
-from tracking.datasets.splits import (
-    QuarantineError,
-    check_splits,
-    load_quarantine,
-    quarantine_record,
-)
+from tracking.datasets.own_footage import batch_times, detect_label_quality
+from tracking.datasets.splits import check_splits, load_quarantine, quarantine_record
+from tracking.footage import GROUPS_FILE, QUARANTINE_FILE, load_footage
+from tracking.labeling import corrected_import, labels_digest
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 TRAIN_LIST = "train.txt"
@@ -85,6 +86,7 @@ class BuildSpec(BaseModel):
     license: str
     source_version: str | None = None
     val_fraction: float = Field(default=0.15, gt=0, lt=0.5)
+    val_blocks: int = Field(default=1, ge=1)
     val_guard_s: float = Field(default=8.0, ge=0)
     inputs: tuple[InputSpec, ...] = Field(min_length=1)
 
@@ -99,17 +101,16 @@ def load_spec(path: Path) -> BuildSpec:
 
 
 def _resolve(path: Path, base: Path) -> Path:
-    path = Path(path)
+    path = Path(path).expanduser()
     return (path if path.is_absolute() else Path(base) / path).resolve()
 
 
 def _source_names(directory: Path, images_dir: Path) -> list[str]:
-    """Class names a label folder was annotated with (import.json, else the batch)."""
-    for candidate in (directory / "import.json", directory.parent / "import.json"):
-        if candidate.is_file():
-            names = json.loads(candidate.read_text(encoding="utf-8")).get("export_names")
-            if names:
-                return [name for name in names if name in taxonomy.CLASS_ID]
+    """The classes somebody (or the pre-labeler) looked for. Only that: the ids in the files are
+    canonical whatever order these names have."""
+    record = corrected_import(directory / "labels")
+    if record:
+        return record["export_names"]
     for root in (directory, images_dir.parent):
         data_yaml = root / "data.yaml"
         if data_yaml.is_file():
@@ -117,16 +118,6 @@ def _source_names(directory: Path, images_dir: Path) -> list[str]:
             return list(names.values()) if isinstance(names, dict) else list(names)
     raise FileNotFoundError(f"Cannot tell which classes {directory} labels (no import.json "
                             f"or data.yaml)")
-
-
-def _timestamps(images_dir: Path) -> tuple[dict[str, float], float | None]:
-    """image stem -> timestamp_s from the batch.json beside the images folder."""
-    path = images_dir.parent / "batch.json"
-    if not path.is_file():
-        raise FileNotFoundError(f"{path} missing: frame times are needed for the val guard")
-    batch = json.loads(path.read_text(encoding="utf-8"))
-    times = {Path(frame["image"]).stem: float(frame["timestamp_s"]) for frame in batch["frames"]}
-    return times, (batch.get("video") or {}).get("fps")
 
 
 def resolve_input(spec: InputSpec, base: Path = BACKEND_DIR) -> dict:
@@ -150,15 +141,15 @@ def resolve_input(spec: InputSpec, base: Path = BACKEND_DIR) -> dict:
     raise FileNotFoundError(f"None of the label alternatives exist for {spec.group}: {tried}")
 
 
-def _frames(resolved: dict) -> list[dict]:
+def _frames(resolved: dict, footage) -> list[dict]:
     spec, images_dir, labels_dir = resolved["spec"], resolved["images_dir"], resolved["labels_dir"]
-    times, _ = _timestamps(images_dir)
     images = {p.stem: p for p in images_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES}
     labels = {p.stem: p for p in (labels_dir / "labels").glob("*.txt")}
     if set(images) != set(labels):
         missing, orphans = sorted(set(images) - set(labels)), sorted(set(labels) - set(images))
         raise ValueError(f"{labels_dir}: images without labels {missing[:5]}, labels without "
                          f"images {orphans[:5]} (an empty .txt means no objects)")
+    times = batch_times(images_dir.parent / "batch.json", images, footage)
     frames = []
     for stem in sorted(images):
         group, frame_index = parse_frame_stem(stem)
@@ -172,55 +163,53 @@ def _frames(resolved: dict) -> list[dict]:
     return frames
 
 
-def split_by_time(frames: list[dict], val_fraction: float, guard_s: float) -> dict:
-    """Per group: the last val_fraction of frames -> val; train frames near it -> guard."""
+def split_by_time(frames: list[dict], val_fraction: float, guard_s: float,
+                  blocks: int = 1) -> dict:
+    """Per group: the last val_fraction of each of `blocks` stretches -> val; train frames near
+    a val frame, before or after it -> guard."""
     assignment = {}
-    boundaries = {}
+    spans = {}
     for group in sorted({frame["group"] for frame in frames}):
         ordered = sorted((f for f in frames if f["group"] == group),
                          key=lambda f: f["timestamp_s"])
-        if len(ordered) < 4:
-            raise ValueError(f"Group {group} has {len(ordered)} frames; need >= 4 for a val block")
-        val_count = max(1, round(len(ordered) * val_fraction))
-        boundary = ordered[-val_count]["timestamp_s"]
-        boundaries[group] = boundary
+        if len(ordered) < 4 * blocks:
+            raise ValueError(f"Group {group} has {len(ordered)} frames; need >= {4 * blocks} for "
+                             f"{blocks} val blocks")
+        val = []
+        for block in range(blocks):
+            stretch = ordered[round(block * len(ordered) / blocks):
+                              round((block + 1) * len(ordered) / blocks)]
+            val.append(stretch[-max(1, round(len(stretch) * val_fraction)):])
+        spans[group] = [[part[0]["timestamp_s"], part[-1]["timestamp_s"]] for part in val]
         for frame in ordered:
-            if frame["timestamp_s"] >= boundary:
-                assignment[frame["stem"]] = "val"
-            elif frame["timestamp_s"] > boundary - guard_s:
-                assignment[frame["stem"]] = "guard"
-            else:
-                assignment[frame["stem"]] = "train"
-    return {"assignment": assignment, "val_start_s": boundaries}
+            away = min(max(start - frame["timestamp_s"], frame["timestamp_s"] - end)
+                       for start, end in spans[group])
+            assignment[frame["stem"]] = "val" if away <= 0 else (
+                "guard" if away < guard_s else "train")
+    return {"assignment": assignment, "val_spans_s": spans}
 
 
-def build(
+def checked_inputs(
     spec: BuildSpec,
-    destination: Path,
     *,
     allow_pseudo_labels: bool = False,
-    quarantine_path: Path | None = None,
+    groups_path: Path = GROUPS_FILE,
+    quarantine_path: Path = QUARANTINE_FILE,
     base: Path = BACKEND_DIR,
-) -> dict:
-    destination = Path(destination).resolve()
-    if destination.exists():
-        raise FileExistsError(f"Refusing to overwrite {destination}")
-    quarantine = load_quarantine(quarantine_path)
+) -> tuple[list[dict], list[dict]]:
+    """The spec's inputs and all their frames, after every check on footage and labels."""
+    footage = load_footage(groups_path, quarantine_path)
     names = list(spec.classes)
-
     resolved = [resolve_input(item, base) for item in spec.inputs]
-    quarantined = sorted({r["spec"].group for r in resolved} & quarantine)
-    if quarantined:
-        raise QuarantineError(f"Quarantined eval groups in the training inputs: {quarantined}. "
-                              f"They never enter a training dataset.")
     for r in resolved:
         if r["quality"] == "unknown":
             raise LabelQualityError(f"{r['labels_dir']}: label provenance unknown (no "
                                     f"import.json or batch.json); import it with labeling tools")
         if r["quality"] in USABLE_WITH_FLAG and not allow_pseudo_labels:
             raise LabelQualityError(
-                f"{r['labels_dir']} holds uncorrected {r['quality']} labels. Correct and import "
-                f"them (labeling import-cvat), or pass allow_pseudo_labels / "
+                f"{r['labels_dir']} holds uncorrected {r['quality']} labels, or labels that "
+                f"changed after they were confirmed. Correct them (python -m "
+                f"tracking.review.frames --batch {r['images_dir'].parent}), or pass "
                 f"--allow-pseudo-labels for an experiment whose weights can never be promoted."
             )
         missing = [name for name in names if name not in r["names"]]
@@ -228,15 +217,40 @@ def build(
             raise ValueError(f"{r['labels_dir']} does not label {missing}; they would be "
                              f"learned as background")
 
-    frames = [frame for r in resolved for frame in _frames(r)]
+    frames = [frame for r in resolved for frame in _frames(r, footage)]
     stems = Counter(frame["stem"] for frame in frames)
     duplicates = sorted(stem for stem, count in stems.items() if count > 1)
     if duplicates:
         raise ValueError(f"Frames listed by two inputs: {duplicates[:10]}")
-    for frame in frames:
-        if frame["group"] in quarantine:  # belt and braces: per-frame check
-            raise QuarantineError(f"{frame['stem']} is from a quarantined group")
-    split = split_by_time(frames, spec.val_fraction, spec.val_guard_s)
+    return resolved, frames
+
+
+def inputs_key(spec: BuildSpec, resolved: list[dict]) -> str:
+    """Short name for exactly this spec with exactly these labels; any correction changes it."""
+    digest = hashlib.sha256(spec.model_dump_json().encode())
+    for r in resolved:
+        digest.update(f"{r['quality']} {labels_digest(r['labels_dir'] / 'labels')}\n".encode())
+    return digest.hexdigest()[:8]
+
+
+def build(
+    spec: BuildSpec,
+    destination: Path,
+    *,
+    allow_pseudo_labels: bool = False,
+    groups_path: Path = GROUPS_FILE,
+    quarantine_path: Path = QUARANTINE_FILE,
+    base: Path = BACKEND_DIR,
+) -> dict:
+    destination = Path(destination).expanduser().resolve()
+    if destination.exists():
+        raise FileExistsError(f"Refusing to overwrite {destination}")
+    names = list(spec.classes)
+    quarantine = load_quarantine(quarantine_path)
+    resolved, frames = checked_inputs(
+        spec, allow_pseudo_labels=allow_pseudo_labels, groups_path=groups_path,
+        quarantine_path=quarantine_path, base=base)
+    split = split_by_time(frames, spec.val_fraction, spec.val_guard_s, spec.val_blocks)
     assignment = split["assignment"]
     groups_by_split = {"train": sorted({f["group"] for f in frames
                                         if assignment[f["stem"]] == "train"}),
@@ -324,10 +338,11 @@ def build(
         "source_license": spec.license,
         "names": names,
         "split_unit": "time block within group",
-        "split_policy": (f"per group: last {spec.val_fraction} of frames by time -> val "
-                         f"(best.pt selection only; same game, optimistic); train frames "
-                         f"within {spec.val_guard_s} s before it dropped"),
-        "val_start_s": split["val_start_s"],
+        "split_policy": (f"per group: last {spec.val_fraction} of each of {spec.val_blocks} "
+                         f"stretches of time -> val (selects best.pt and the threshold; same "
+                         f"game, optimistic); train frames within {spec.val_guard_s} s of it "
+                         f"dropped"),
+        "val_spans_s": split["val_spans_s"],
         "evaluation_domain": "none: score candidates with evaluate.py on quarantined eval sets",
         "quarantine": quarantine_record(quarantine_path),
         "groups": {**groups_by_split, "test": []},
@@ -356,12 +371,10 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--allow-pseudo-labels", action="store_true",
                         help="accept uncorrected labels; the weights can never be promoted")
-    parser.add_argument("--quarantine", type=Path, default=None)
     args = parser.parse_args(argv)
     manifest = build(load_spec(args.spec), args.destination,
-                     allow_pseudo_labels=args.allow_pseudo_labels,
-                     quarantine_path=args.quarantine)
-    print(f"Built {args.destination.resolve()} ({MANIFEST_NAME} beside data.yaml)")
+                     allow_pseudo_labels=args.allow_pseudo_labels)
+    print(f"Built {args.destination} ({MANIFEST_NAME} beside data.yaml)")
     print(f"Label quality: {manifest['label_quality']}")
     print(f"Frames per group: {manifest['frames_per_group']}")
     print(f"Train share per group: {manifest['train_share_per_group']}")

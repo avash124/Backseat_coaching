@@ -1,0 +1,31 @@
+# Shippable player detector: COCO weights + the user's own film. May ship once the teams on film
+# consented and the license of Ultralytics' weights and code (AGPL-3.0 or paid) is settled.
+#   python -m tracking.training recipe tracking/train_requests/shippable
+# Run it from backend/ with the CUDA environment. The same command goes on after an interruption.
+model: tracking/weights/coco/yolo26s.pt
+start_weights_sha256: 646f8bc3fe0a656803d95c294f7852321748cb29d13466a1af8862e2db384a1b
+run_name: players-shippable-v1
+output_dir: ~/nextup-data/runs  # checkpoints change every epoch; the repo folder is cloud-synced
+imgsz: 1280  # the size the product runs at; at 640 a far-side player would be 13 to 33 pixels tall
+# Measured on a laptop's RTX 4060 (8 GB) with 99 pictures an epoch, without worker processes:
+#   batch 8, backbone frozen   6.3 GB   7 s an epoch  <- used here
+#   batch 4, backbone frozen   3.7 GB  13 s           <- if other programs need the card
+#   batch 4, nothing frozen    5.6 GB  12 s
+#   batch 6, nothing frozen    over 8 GB: Windows moves the rest to main memory, 40 s
+# Measured with these settings, 231 training and 10 val pictures, while other programs were busy:
+# 27 to 38 s an epoch, 60 to 70 s for the first after each start. Calculated from that, a full run
+# on 300 frames takes 50 to 70 minutes. A run killed after epoch 2 went on with epoch 3.
+batch: 8
+freeze: 11  # the backbone keeps what it learned from many scenes; one gym would only narrow it
+optimizer: AdamW  # needs fewer steps than MuSGD, and there are only 4 to 6 steps per epoch
+lr0: 0.0017  # what Ultralytics itself picks for two classes and a short run
+epochs: 100  # about 400 steps on 240 frames
+patience: 30  # val is small, so its score jumps; don't stop on a few bad epochs
+close_mosaic: 10
+augmentation:
+  mosaic: 1.0  # the strongest help against learning a few hundred pictures by heart
+  scale: 0.3  # not 0.5: half size would make far-side players smaller than any in our film
+  hsv_h: 0.1  # shifts jersey colors, so that "player" doesn't come to mean these teams' colors
+device: "0"
+workers: 0  # each worker process costs 1 to 3 GB of memory on Windows; reading isn't the bottleneck
+plots: false  # plots are pictures of the players
