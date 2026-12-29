@@ -178,7 +178,10 @@ def test_source_is_two_class_replay_is_scoped_and_hint_is_never_a_label(
     draft = batch.export(root, cache)
     assert "basketball" not in (root / "data.yaml").read_text()
     assert "basketball" in (draft / "data.yaml").read_text()
-    assert json.loads((draft / "summary.json").read_text())["counts"]["ball_hints"] == 1
+    # The Harvard-Duke replay never shows an estimate: a hidden ball counts as missing there.
+    hinted = group_id != broadcast.acc.GROUP
+    counts = json.loads((draft / "summary.json").read_text())["counts"]
+    assert (counts["ball_hints"], counts["ball_missing"]) == ((1, 0) if hinted else (0, 1))
     monkeypatch.setattr(broadcast, "sha256_file", lambda _: group.video_sha256)
     monkeypatch.setattr(broadcast.Broadcast, "__enter__", lambda self: self)
     monkeypatch.setattr(broadcast.Broadcast, "__exit__", lambda *args: None)
@@ -198,7 +201,8 @@ def test_source_is_two_class_replay_is_scoped_and_hint_is_never_a_label(
             with pytest.raises(BadRequest):
                 app.get("replay", {"stem": stem})
         else:
-            assert page["ball_hint"] and page["offsets"] == [i * profile.step for i in range(-6, 7)]
+            assert bool(page["ball_hint"]) == hinted
+            assert page["offsets"] == [i * profile.step for i in range(-6, 7)]
 
             def image(endpoint):
                 data, mime = app.get(endpoint, {"stem": stem})
