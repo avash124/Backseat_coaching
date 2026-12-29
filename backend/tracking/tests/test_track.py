@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from tracking.config import TrackerConfig
+from tracking.motion import apply_homography, shift_and_zoom
 from tracking.track import TRACKER_KINDS, PlayerTracker, uses_reid
 
 
@@ -158,3 +159,98 @@ def test_appearance_tracker_requires_reid_model():
         PlayerTracker(TrackerConfig(kind="deepocsort"), confidence=0.1)
     # Motion-only variants do not need one.
     PlayerTracker(TrackerConfig(kind="botsort", appearance=False), confidence=0.1)
+
+
+def shifting_camera(k):
+    """A window that moves 25 pixels per frame over a fixed panorama."""
+    return np.array([[1, 0, -25.0 * k], [0, 1, 0], [0, 0, 1]])
+
+
+def turning_camera(k):
+    """Turns 1.5 degrees per frame and zooms in, seeing 640 pixels in 50 degrees at first."""
+    turn, focal = np.radians(1.5 * k), 320 / np.tan(np.radians(25))
+    first = np.array([[focal, 0, 320], [0, focal, 180], [0, 0, 1]])
+    now = np.array([[focal * (1 + k / 160), 0, 320], [0, focal * (1 + k / 160), 180], [0, 0, 1]])
+    rotation = [[np.cos(turn), 0, -np.sin(turn)], [0, 1, 0], [np.sin(turn), 0, np.cos(turn)]]
+    return now @ np.array(rotation) @ np.linalg.inv(first)
+
+
+def follow_standing_people(camera, correct):
+    """80 frames of people who stand still while the camera pans. Returns the track IDs each
+    of them got, and every (detection, reported box) pair."""
+    rng = np.random.default_rng(1)
+    tracker = PlayerTracker(TrackerConfig(min_hits=1), confidence=0.1)
+    image = np.zeros((360, 640, 3), np.uint8)
+    # Directions seen from the camera, all around it; a person is a point plus a size.
+    if camera is shifting_camera:
+        people = np.column_stack((np.arange(20, 2700, 70), np.full(39, 200), np.ones(39)))
+    else:
+        focal, angles = 320 / np.tan(np.radians(25)), np.radians(np.arange(-24, 150, 6))
+        people = np.column_stack(
+            (focal * np.sin(angles) + 320 * np.cos(angles), 180 * np.cos(angles) + 10,
+             np.cos(angles))
+        )
+    view, previous = np.eye(3), camera(0)
+    ids, boxes = {}, []
+    for k in range(80):
+        now = camera(k)
+        view = shift_and_zoom(now @ np.linalg.inv(previous), 640, 360) @ view
+        previous = now
+        points = people @ now.T
+        points = np.where(points[:, 2:] > 0.01, points, np.nan)  # the rest is behind it
+        x, y = points[:, 0] / points[:, 2], points[:, 1] / points[:, 2]
+        seen = np.flatnonzero((x > 0) & (x < 640))
+        # Boxes stick out of the picture at its sides, as a detector's can.
+        rows = np.array(
+            [[x[p] - 12, y[p] - 40, x[p] + 12, y[p] + 40, 0.9, 0] for p in seen], np.float32
+        )
+        rows[:, :4] += rng.normal(0, 0.5, (len(rows), 4))
+        for item in tracker.update(rows, image, view if correct else None):
+            ids.setdefault(int(seen[item.detection_index]), set()).add(item.track_id)
+            boxes.append((rows[item.detection_index], item.bbox_xyxy))
+    return ids, boxes
+
+
+@pytest.mark.parametrize("camera", [shifting_camera, turning_camera])
+def test_people_keep_their_id_through_a_long_pan(camera):
+    ids, boxes = follow_standing_people(camera, correct=True)
+    assert len(ids) > 20
+    assert all(len(own) == 1 for own in ids.values())
+    assert len(set.union(*ids.values())) == len(ids)
+    # The output is the detector's box, clipped where this frame ends, not the first view.
+    for row, box in boxes:
+        assert box == tuple(np.clip(row[:4], 0, [640, 360, 640, 360]).tolist())
+    without, _ = follow_standing_people(camera, correct=False)
+    assert sum(len(own) > 1 for own in without.values()) > 10
+
+
+def test_the_whole_homography_would_turn_boxes_upside_down():
+    # Why the view is chained from shifts and zooms: this pan has passed 90 degrees.
+    top, bottom = apply_homography(np.linalg.inv(turning_camera(75)), [[300, 100], [300, 200]])
+    assert top[1] > bottom[1]
+
+
+def test_a_reset_starts_from_the_new_view():
+    tracker = PlayerTracker(TrackerConfig(min_hits=1), confidence=0.1)
+    image = np.zeros((360, 640, 3), np.uint8)
+    box = np.array([[300, 100, 330, 180, 0.9, 0]], np.float32)
+    far = np.array([[1, 0, -5000.0], [0, 1, 0], [0, 0, 1]])
+    before = {tracker.update(box, image, far)[0].track_id for _ in range(3)}
+    tracker.reset()
+    after = {tracker.update(box, image, np.eye(3))[0].track_id for _ in range(3)}
+    assert len(before) == len(after) == 1 and before != after
+
+
+def test_a_track_without_its_detection_is_an_error():
+    # The tracker's own box may lie in another view, so it must never be reported.
+    tracker = PlayerTracker(TrackerConfig(min_hits=1), confidence=0.1)
+    tracker.tracker.update = lambda *_: np.array([[20, 10, 40, 80, 0, 0.9, 0, -1]], np.float32)
+    box = np.array([[20, 10, 40, 80, 0.9, 0]], np.float32)
+    with pytest.raises(ValueError, match="without its detection"):
+        tracker.update(box, np.zeros((100, 100, 3), np.uint8))
+
+
+@pytest.mark.parametrize("kind", [kind for kind in TRACKER_KINDS if kind != "ocsort"])
+def test_pan_correction_is_refused_for_other_trackers(kind):
+    with pytest.raises(ValueError, match="ocsort"):
+        TrackerConfig(kind=kind, pan_correction=True)

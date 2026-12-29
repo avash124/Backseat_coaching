@@ -13,6 +13,8 @@ Phases (PLAN.md §2-3):
 - Resume: `train_detector(..., resume=True)` (or `resume_run(run_dir)`) continues
   `<run>/weights/last.pt` after a preemption, and returns the recorded result if the run
   already finished, so a retried GPU job is idempotent.
+- Recipe: `python -m tracking.training recipe tracking/train_requests/<name>` builds the dataset
+  from the labels as they are now, then trains, or resumes the run it already started on them.
 
 Each run directory gets, next to Ultralytics' own args.yaml / results.csv / weights/:
     train_config.json      the TrainConfig + phase as started (resume must match it)
@@ -32,6 +34,7 @@ import json
 import math
 import platform
 import shutil
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,12 +45,19 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from tracking.datasets.common import (
     MANIFEST_NAME,
+    UNKNOWN_GROUPS,
+    checkpoint_history,
     dataset_names,
     file_sha256,
+    iter_dataset_images,
     label_quality,
     load_data_yaml,
+    parse_frame_stem,
+    read_manifest,
+    training_groups,
     verify_dataset,
 )
+from tracking.datasets.splits import QUARANTINE_PATH, QuarantineError, load_quarantine
 
 Phase = Literal["train", "pretrain", "finetune"]
 RunState = Literal["absent", "incomplete", "resumable", "finished", "unrecorded"]
@@ -67,6 +77,8 @@ FINETUNE_LR0 = 0.001  # 1/10 of the default lr0 (PLAN.md §3)
 TRAIN_CONFIG_NAME = "train_config.json"
 RESOLVED_CONFIG_NAME = "resolved_config.json"
 RESULT_NAME = "run_result.json"
+# Outside the repo: datasets hold pictures of minors, and the repo folder is synced to a cloud.
+DATASETS_DIR = Path("~/nextup-data/datasets")
 # Settings that may change on resume without changing what is being trained.
 RESUMABLE_OVERRIDES = frozenset({"device", "workers"})
 
@@ -128,6 +140,11 @@ class TrainConfig(BaseModel):
     plots: bool = True
     expected_dataset_sha256: str | None = Field(default=None, pattern=SHA256_PATTERN)
     start_weights_sha256: str | None = Field(default=None, pattern=SHA256_PATTERN)
+
+    @field_validator("data", "output_dir")
+    @classmethod
+    def _home(cls, value: Path) -> Path:
+        return value.expanduser()
 
     @field_validator("batch")
     @classmethod
@@ -261,6 +278,10 @@ def ultralytics_args(cfg: TrainConfig, data_yaml: Path, run_dir: Path) -> dict:
         args["freeze"] = cfg.freeze
     if cfg.device is not None:
         args["device"] = cfg.device
+    if cfg.optimizer == "AdamW":
+        # Ultralytics starts the bias learning rate at 0.1, which is meant for SGD. Its own
+        # "auto" mode sets 0 when it picks AdamW, but not when AdamW is asked for by name.
+        args["warmup_bias_lr"] = 0.0
     return args
 
 
@@ -283,7 +304,33 @@ def _check_same_config(run_dir: Path, cfg: TrainConfig, phase: Phase) -> None:
     if saved["phase"] != phase:
         differs.append("phase")
     if differs:
-        raise ValueError(f"Cannot resume {run_dir}: config differs from {path} in {differs}")
+        raise ValueError(f"Cannot resume {run_dir}: config differs from {path} in {differs}. "
+                         f"Give the new run another run_name.")
+
+
+def _check_same_dataset(run_dir: Path, dataset_dir: Path) -> None:
+    resolved = json.loads((run_dir / RESOLVED_CONFIG_NAME).read_text(encoding="utf-8"))
+    if resolved["dataset"]["dataset_sha256"] != read_manifest(dataset_dir)["dataset_sha256"]:
+        raise ValueError(f"Cannot resume {run_dir}: {dataset_dir} was rebuilt since that run "
+                         f"started. Give the new run another run_name.")
+
+
+def refuse_held_out_groups(groups: set[str], quarantine_path: Path = QUARANTINE_PATH) -> None:
+    if seen := sorted(groups & load_quarantine(quarantine_path)):
+        raise QuarantineError(f"Training would reuse held-out groups {seen}. "
+                              "Check the dataset and the starting weights.")
+
+
+def refuse_held_out(dataset_dir: Path, quarantine_path: Path = QUARANTINE_PATH) -> None:
+    """The last check, whichever builder made the dataset: it may be older than the quarantine."""
+    quarantine = load_quarantine(quarantine_path)
+    held_out = [stem for stem, split, _ in iter_dataset_images(dataset_dir)
+                if split != "test" and stem.partition("_")[0] in quarantine]
+    if held_out:
+        raise QuarantineError(f"{dataset_dir} holds {len(held_out)} held-out frames, for example "
+                              f"{held_out[0]}. Build it again without them.")
+    if (dataset_dir / MANIFEST_NAME).is_file():
+        refuse_held_out_groups(training_groups(read_manifest(dataset_dir)), quarantine_path)
 
 
 def _epochs_completed(run_dir: Path) -> int:
@@ -343,9 +390,15 @@ def train_detector(
     *,
     phase: Phase = "train",
     resume: bool = False,
+    start_groups: tuple[str, ...] = (),
+    start_label_quality: str | None = None,
     on_checkpoint: Callable[[Path], None] | None = None,
 ) -> RunResult:
-    """Train (or resume) one run. `on_checkpoint(last_pt)` fires after every checkpoint save."""
+    """Train (or resume) one run. `on_checkpoint(last_pt)` fires after every checkpoint save.
+
+    `start_groups` and `start_label_quality` are what `checkpoint_history` said about the start
+    weights on the machine that has the registry, when this one hasn't (Modal).
+    """
     cfg = cfg.model_copy(update={
         "data": Path(cfg.data).resolve(),
         "output_dir": Path(cfg.output_dir).resolve(),
@@ -356,6 +409,7 @@ def train_detector(
         raise FileExistsError(f"{run_dir} exists ({state}); pass resume=True or a new run_name")
     if state in ("resumable", "finished", "unrecorded"):
         _check_same_config(run_dir, cfg, phase)
+        _check_same_dataset(run_dir, cfg.data.parent)
     dataset_dir = cfg.data.parent
     names = dataset_names(load_data_yaml(dataset_dir))
     if state == "finished":
@@ -366,6 +420,18 @@ def train_detector(
 
     # Re-hash the dataset so the recorded hash is what is actually trained on.
     manifest = verify_dataset(dataset_dir, cfg.expected_dataset_sha256)
+    refuse_held_out(dataset_dir)
+    start = run_dir / "weights" / "last.pt" if state == "resumable" else Path(cfg.model)
+
+    def history(weights: Path) -> tuple[set[str], str | None]:
+        groups, quality = checkpoint_history(weights)
+        if start_label_quality:
+            groups, quality = groups - {UNKNOWN_GROUPS}, start_label_quality
+        groups |= set(start_groups)
+        refuse_held_out_groups(groups)
+        return groups, quality
+
+    exposed, _ = history(start)
     run_dir.mkdir(parents=True, exist_ok=True)
     data_yaml = _resolved_data_yaml(dataset_dir, run_dir)
     shutil.copy2(dataset_dir / MANIFEST_NAME, run_dir / MANIFEST_NAME)
@@ -387,6 +453,7 @@ def train_detector(
         if cfg.start_weights_sha256 and cfg.start_weights_sha256 != start_sha256:
             raise ValueError(f"Start weights {start_path} are {start_sha256}, "
                              f"expected {cfg.start_weights_sha256}")
+        exposed, start_quality = history(start_path)  # Ultralytics may just have downloaded it
         train_kwargs = ultralytics_args(cfg, data_yaml, run_dir)
         _write_json(run_dir / TRAIN_CONFIG_NAME,
                     {"phase": phase, "config": cfg.model_dump(mode="json")})
@@ -406,9 +473,10 @@ def train_detector(
                 "label_quality": label_quality(manifest),
             },
             "start_weights": {"model": cfg.model, "path": start_path.as_posix(),
-                              "sha256": start_sha256},
+                              "sha256": start_sha256, "label_quality": start_quality},
             "versions": library_versions(),
         }
+    resolved["dataset"]["training_groups"] = sorted(exposed | training_groups(manifest))
     _write_json(run_dir / RESOLVED_CONFIG_NAME, resolved)
 
     if on_checkpoint is not None:
@@ -468,6 +536,40 @@ def load_config(path: Path, **overrides) -> TrainConfig:
     return TrainConfig.model_validate({**data, **overrides})
 
 
+def _keep_awake() -> None:
+    """Ask Windows not to sleep until this process ends, as a video player does."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # CONTINUOUS | SYSTEM_REQUIRED
+
+
+def train_recipe(recipe: Path, *, allow_pseudo_labels: bool = False,
+                 datasets_dir: Path = DATASETS_DIR, **registry_files) -> RunResult:
+    """Build the dataset of `recipe`/dataset.yaml if needed, then train `recipe`/train.yaml.
+
+    Dataset and run are named after the labels' content. So the same command resumes a run that
+    was interrupted, and after new corrections it starts a new one instead of mixing the two.
+    """
+    from tracking.datasets import own_games
+
+    recipe = Path(recipe)
+    spec = own_games.load_spec(recipe / "dataset.yaml")
+    options = {"allow_pseudo_labels": allow_pseudo_labels, **registry_files}
+    resolved, _ = own_games.checked_inputs(spec, **options)  # also when the dataset exists
+    key = own_games.inputs_key(spec, resolved)
+    dataset = Path(datasets_dir).expanduser() / f"{recipe.name}-{key}"
+    if dataset.exists() and not (dataset / MANIFEST_NAME).is_file():
+        shutil.rmtree(dataset)  # the manifest is written last: this build was interrupted
+    if not dataset.exists():
+        own_games.build(spec, dataset, **options)
+    cfg = load_config(recipe / "train.yaml", data=dataset / "data.yaml")
+    cfg = cfg.model_copy(update={"run_name": f"{cfg.run_name}-{key}"})
+    print(f"Dataset {dataset}\nRun {cfg.run_dir}", flush=True)
+    _keep_awake()
+    return train_detector(cfg, resume=True)
+
+
 def smoke_config(data_yaml: Path, output_dir: Path, run_name: str = "smoke") -> TrainConfig:
     """1 epoch of a from-scratch yolo26n at 64 px on CPU: seconds, no downloads."""
     return TrainConfig(
@@ -482,11 +584,23 @@ def build_smoke_dataset(directory: Path) -> Path:
     from tracking.datasets import own_footage, synthetic
 
     directory = Path(directory)
-    synthetic.write_frames(directory / "frames")
-    quarantine = directory / "quarantine.yaml"
+    groups, folders = {}, []
+    for number, group in enumerate(("synth-a", "synth-b", "synth-c", "synth-d")):
+        folder = directory / "frames" / group
+        images = synthetic.write_frames(folder, groups=(group,), seed=number)
+        video = f"{number:064x}"  # there is no film; each group just needs one of its own
+        indices = [parse_frame_stem(image.stem)[1] for image in images]
+        _write_json(folder / "batch.json", {"video": {"sha256": video}, "frames": [
+            {"image": image.name, "frame_index": index, "timestamp_s": index / 30}
+            for image, index in zip(images, indices)]})
+        groups[group] = {"video_sha256": video, "start_s": 0, "end_s": None,
+                         "use": "training: synthetic"}
+        folders.append(folder)
+    registry, quarantine = directory / "groups.yaml", directory / "quarantine.yaml"
+    registry.write_text(yaml.safe_dump({"groups": groups}), encoding="utf-8")
     quarantine.write_text("groups: []\n", encoding="utf-8")
-    own_footage.build([directory / "frames"], directory / "smoke_v1", val_fraction=0.25,
-                      test_fraction=0.25, quarantine_path=quarantine,
+    own_footage.build(folders, directory / "smoke_v1", val_fraction=0.25,
+                      test_fraction=0.25, groups_path=registry, quarantine_path=quarantine,
                       source_version="synthetic", license="synthetic")
     return directory / "smoke_v1" / "data.yaml"
 
@@ -503,8 +617,18 @@ def main(argv: list[str] | None = None) -> RunResult:
     train.add_argument("--weights", default=None, help="starting weights (finetune)")
     train.add_argument("--freeze-backbone", action="store_true")
     train.add_argument("--resume", action="store_true")
+    recipe = commands.add_parser("recipe", help="dataset.yaml + train.yaml in one folder: "
+                                                "build if needed, then train or resume")
+    recipe.add_argument("recipe", type=Path, help="tracking/train_requests/<name>")
+    recipe.add_argument("--allow-pseudo-labels", action="store_true",
+                        help="accept uncorrected labels; the weights can never be promoted")
+    recipe.add_argument("--datasets", type=Path, default=DATASETS_DIR,
+                        help="where built datasets go (outside the synced repo folder)")
     args = parser.parse_args(argv)
-    if args.command == "smoke":
+    if args.command == "recipe":
+        result = train_recipe(args.recipe, allow_pseudo_labels=args.allow_pseudo_labels,
+                              datasets_dir=args.datasets)
+    elif args.command == "smoke":
         if args.output.exists():
             raise FileExistsError(f"{args.output} exists; choose a new --output")
         data_yaml = build_smoke_dataset(args.output)

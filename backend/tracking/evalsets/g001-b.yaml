@@ -1,16 +1,17 @@
-# Stopgap detection eval set: g001-b, the quarantined last third of game g001 (batch 1).
+# Stopgap detection eval set: g001-b, the quarantined last third of the first five minutes of
+# game 1 (see groups.yaml). Batch 1, pre-labeled again with the ball.
 #
-# The labels are uncorrected model PRE-LABELS until a human corrects them in CVAT. Until
-# then, evaluate.py runs on this set only with --diagnostic, and those scores measure
-# agreement with players-v1, not accuracy. After `labeling import-cvat`, point `labels:` at
-# .../g001-b/corrected/labels and set labels_status: corrected.
+# The labels are uncorrected model PRE-LABELS until a person corrects them. Until then,
+# evaluate.py runs on this set only with --diagnostic, and those scores measure agreement with
+# the model that made the labels, not accuracy. Once every frame is confirmed on the review page,
+# point `labels:` at .../g001-b/corrected/labels and set labels_status: corrected.
 name: g001-b
 description: >
-  Every frame of g001-b that the >=4 s spacing rule allows (26 frames, 205.0-308.5 s), from
-  one fixed camera. The players and gym are also in training group g001-a, so this measures
-  within-game generalization only.
+  Every frame of g001-b that the >=4 s spacing rule allows (26 frames, 205.0-308.5 s), 1080p from
+  a panning camera (a moving crop of a stitched panorama). The players and gym are also in
+  training groups g001-a and g001-c, so this measures within-game generalization only.
 groups: [g001-b]
-images: ../datasets/own/labeling/g001-batch1/g001-b/images
-labels: ../datasets/own/labeling/g001-batch1/g001-b/labels
+images: ~/nextup-data/labeling/g001-batch1-ball/g001-b/images
+labels: ~/nextup-data/labeling/g001-batch1-ball/g001-b/labels
 labels_status: prelabel
-classes: [player, referee]
+classes: [player, referee, basketball]

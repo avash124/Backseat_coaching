@@ -11,8 +11,11 @@ Run from ``backend/``::
     python -m tracking.external_gt prepare-trackid3x3 --subset indoor
     python -m tracking.external_gt prepare-trackid3x3 --subset outdoor --transcode-height 1080
     python -m tracking.external_gt check --evalset ext-teamtrack-fisheye
+    python -m tracking.external_gt excerpts --evalset ext-trackid3x3-outdoor --out DIR
+    python -m tracking.external_gt window --evalset ext-teamtrack-fisheye --pan normal --out DIR
+    python -m tracking.external_gt detect-local --evalset ext-teamtrack-fisheye --out DIR
     python -m tracking.external_gt detect-modal --evalset ext-teamtrack-fisheye ...  # paid GPU
-    python -m tracking.external_gt compare --evalset ext-teamtrack-fisheye ...       # CPU
+    python -m tracking.external_gt compare --evalset ext-teamtrack-fisheye ...
     python -m tracking.external_gt score --evalset NAME --runs DIR --out FILE
 
 Tracking eval-set manifests (``evalsets/ext-*.yaml``, ``kind: tracking``)
@@ -25,8 +28,18 @@ Tracking eval-set manifests (``evalsets/ext-*.yaml``, ``kind: tracking``)
 decoded frame index + 1, pixel xywh, conf 1, class 1 = player).
 
 Reports from these sets are always ``diagnostic``: the labels are external (another camera
-and population), and until the groups are added to ``quarantine.yaml`` that is a second
-reason. ``evaluate.py``'s own commands are unchanged; this module reuses its TrackEval glue.
+and population). ``evaluate.py``'s own commands are unchanged; this module reuses its
+TrackEval glue.
+
+Derived sets (``excerpts``, ``window``)
+---------------------------------------
+Both write new clips with their labels and a manifest ``OUT/evalsets/<name>.yaml``, to be used
+with ``--evalsets-dir OUT/evalsets``. OUT must be outside the repo: the clips are large.
+
+- ``excerpts`` cuts short clips, spread over each long film.
+- ``window`` moves a 1920x1080 window over a wider picture as somebody following the play
+  would, so a fixed panorama becomes a panning camera with exact labels and a known pan. Boxes
+  are cut to the window; people with less than ``MIN_INSIDE`` of their box inside are left out.
 
 Scoring
 -------
@@ -46,9 +59,16 @@ Two additions:
   drops tracker ids that never match any GT player at IoU >= 0.5 in any frame, which
   isolates association quality. It is a diagnostic view, not a standard metric.
 
-``compare`` tracks every sequence on CPU from cached Modal detections (``detect-modal``),
-for each tracker variant x stitching on/off, with the pipeline's defaults otherwise, and
-records the code state (stage versions, source hash, ``git diff --stat``) with the results.
+``compare`` tracks every sequence from cached detections (``detect-local`` or
+``detect-modal``), for each tracker variant x stitching on/off, with the pipeline's defaults
+otherwise, and records the code state (stage versions, source hash, ``git diff --stat``) with
+the results. For each number it gives a 95% interval over the sequences, and the same for the
+difference to the first variant: a difference that the sequences don't agree on is no reason to
+change the default.
+
+Long commands can be run in short steps: with ``--max-minutes M``, ``detect-local`` and
+``compare`` start nothing new after M minutes and exit with code 75 if work is left. The same
+command goes on from there.
 """
 
 from __future__ import annotations
@@ -66,10 +86,11 @@ import shutil
 import subprocess
 import sys
 import time
+import unittest.mock
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -85,7 +106,6 @@ from tracking.evaluate import (
 from tracking.labeling import (
     BACKEND_DIR,
     GROUP_ID_RE,
-    MOT_LABELS,
     MOT_PLAYER_CLASS,
     QUARANTINE_FILE,
     load_quarantine,
@@ -104,6 +124,8 @@ CONVERSION_KIND = "external_mot_import"
 REPORT_KIND = "external_tracking"
 REPORT_VERSION = "1"
 NAME_RE = re.compile(r"[a-z0-9-]+")
+# Exit code of a command that stopped because its time was up and has work left.
+MORE_TO_DO = 75
 METRIC_KEYS = (
     "HOTA", "DetA", "AssA", "LocA", "DetRe", "DetPr", "AssRe", "AssPr", "HOTA(0)",
     "IDF1", "IDP", "IDR", "IDTP", "IDFN", "IDFP",
@@ -317,7 +339,8 @@ def write_external_gt(
     video_info = video_info or probe_video(video)
     gt_path = out_dir / "gt" / "gt.txt"
     count = write_mot(gt_path, rows)
-    (out_dir / "gt" / "labels.txt").write_text("".join(f"{n}\n" for n in MOT_LABELS), "utf-8")
+    # Neither dataset labels referees, so the file names the one class it holds.
+    (out_dir / "gt" / "labels.txt").write_text("player\n", "utf-8")
     frames = [int(row[0]) for row in rows]
     (out_dir / "seqinfo.ini").write_text(
         "[Sequence]\n"
@@ -351,6 +374,63 @@ def write_external_gt(
     return record
 
 
+def _encode(
+    source: Path,
+    target: Path,
+    size: tuple[int, int],
+    picture: Callable[[int, object], np.ndarray],
+    *,
+    first: int = 0,
+    count: int | None = None,
+    crf: int = 18,
+    preset: str = "veryfast",
+) -> int:
+    """Write ``count`` frames from index ``first`` on as H.264; returns how many.
+
+    ``picture(n, frame)`` gives the BGR image of the n-th written frame. Presentation times are
+    the source's, counted from the first written frame if that isn't the film's first.
+    """
+    import av
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".partial.mp4")
+    with av.open(str(source)) as reader:
+        stream = reader.streams.video[0]
+        stream.thread_type = "AUTO"
+        start = None
+        if first:
+            # The labels count decoded frames, which come out in the order of these times.
+            times = sorted(p.pts for p in reader.demux(stream) if p.pts is not None)
+            start = times[first]
+            reader.seek(start, stream=stream)
+        with av.open(str(partial), "w") as writer:
+            out = writer.add_stream("libx264", rate=stream.average_rate or stream.guessed_rate)
+            out.width, out.height = size
+            out.pix_fmt = "yuv420p"
+            out.time_base = stream.time_base
+            out.codec_context.time_base = stream.time_base
+            out.options = {"crf": str(crf), "preset": preset}
+            written = 0
+            for frame in reader.decode(stream):
+                if start is not None and frame.pts < start:
+                    continue
+                if written == count:
+                    break
+                image = np.ascontiguousarray(picture(written, frame))
+                new = av.VideoFrame.from_ndarray(image, format="bgr24")
+                new.pts, new.time_base = frame.pts - (start or 0), frame.time_base
+                for packet in out.encode(new):
+                    writer.mux(packet)
+                written += 1
+            for packet in out.encode():
+                writer.mux(packet)
+    partial.replace(target)
+    decoded = probe_video(target, count_frames=True).frames
+    if decoded != written:
+        raise ValueError(f"{target}: wrote {written} frames but decodes {decoded}")
+    return written
+
+
 def transcode_video(
     source: Path, target: Path, height: int = 1080, crf: int = 18, preset: str = "veryfast"
 ) -> dict:
@@ -361,38 +441,16 @@ def transcode_video(
     tracking/decode.py does (10-bit HDR sources are converted without tone mapping, which is
     also what the pipeline would see from the original file).
     """
-    import av
-
     source, target = Path(source), Path(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".partial.mp4")
     started = time.time()
-    with av.open(str(source)) as reader:
-        stream = reader.streams.video[0]
-        stream.thread_type = "AUTO"
-        width = round(stream.width * height / stream.height / 2) * 2
-        rate = stream.average_rate or stream.guessed_rate
-        with av.open(str(partial), "w") as writer:
-            out = writer.add_stream("libx264", rate=rate)
-            out.width, out.height, out.pix_fmt = width, height, "yuv420p"
-            out.time_base = stream.time_base
-            out.codec_context.time_base = stream.time_base
-            out.options = {"crf": str(crf), "preset": preset}
-            frames = 0
-            for frame in reader.decode(stream):
-                image = frame.to_ndarray(format="bgr24", width=width, height=height,
-                                         interpolation="AREA")
-                new = av.VideoFrame.from_ndarray(image, format="bgr24")
-                new.pts, new.time_base = frame.pts, frame.time_base
-                for packet in out.encode(new):
-                    writer.mux(packet)
-                frames += 1
-            for packet in out.encode():
-                writer.mux(packet)
-    partial.replace(target)
-    decoded = probe_video(target, count_frames=True)
-    if decoded.frames != frames:
-        raise ValueError(f"{target}: wrote {frames} frames but decodes {decoded.frames}")
+    original = probe_video(source)
+    width = round(original.width * height / original.height / 2) * 2
+    frames = _encode(
+        source, target, (width, height),
+        lambda n, frame: frame.to_ndarray(format="bgr24", width=width, height=height,
+                                          interpolation="AREA"),
+        crf=crf, preset=preset,
+    )
     return {
         "source": _rel(source, REPO_DIR),
         "source_sha256": sha256_file(source),
@@ -401,7 +459,7 @@ def transcode_video(
         "frames": frames,
         "width": width,
         "height": height,
-        "scale": height / probe_video(source).height,
+        "scale": height / original.height,
         "codec": f"libx264 crf {crf} preset {preset}, yuv420p, source pts copied",
         "seconds": round(time.time() - started, 1),
     }
@@ -535,6 +593,9 @@ def _combine_raw(raws: Sequence[dict], iou_threshold: float) -> dict:
     from trackeval.metrics import CLEAR, HOTA, Identity
 
     config = {"THRESHOLD": iou_threshold, "PRINT_CONFIG": False}
+    # compare reads its scores back from JSON, where arrays are lists.
+    raws = [{name: {k: np.asarray(v) if isinstance(v, list) else v for k, v in part.items()}
+             for name, part in raw.items()} for raw in raws]
     with contextlib.redirect_stdout(io.StringIO()):
         classes = {"HOTA": HOTA(), "CLEAR": CLEAR(dict(config)),
                    "Identity": Identity(dict(config))}
@@ -704,17 +765,26 @@ def score_evalset(
     include_all_roles: bool = False,
 ) -> dict:
     """Score one tracks.json per sequence and combine; always a diagnostic report."""
+    lookup = tracks_for if callable(tracks_for) else (lambda seq: tracks_for[seq.name])
+    scores = [
+        score_sequence(seq.gt, lookup(seq), iou_threshold=iou_threshold,
+                       drop_unlabeled_tracks=drop_unlabeled_tracks,
+                       include_all_roles=include_all_roles)
+        for seq in evalset.sequences
+    ]
+    return evalset_report(evalset, scores, quarantine=quarantine, iou_threshold=iou_threshold)
+
+
+def evalset_report(
+    evalset: TrackingEvalSet,
+    scores: Sequence[dict],
+    *,
+    quarantine: frozenset[str] | None = None,
+    iou_threshold: float = 0.5,
+) -> dict:
+    """The report over one score per sequence, in the manifest's order."""
     if quarantine is None:
         quarantine = load_quarantine(QUARANTINE_FILE)
-    lookup = tracks_for if callable(tracks_for) else (lambda seq: tracks_for[seq.name])
-    sequences = {}
-    scores = []
-    for seq in evalset.sequences:
-        score = score_sequence(seq.gt, lookup(seq), iou_threshold=iou_threshold,
-                               drop_unlabeled_tracks=drop_unlabeled_tracks,
-                               include_all_roles=include_all_roles)
-        scores.append(score)
-        sequences[seq.name] = {k: v for k, v in score.items() if k != "_raw"}
     reasons = policy_reasons(evalset, quarantine)
     report = {
         "report_version": REPORT_VERSION,
@@ -731,11 +801,67 @@ def score_evalset(
             "quarantined": sorted(set(evalset.groups) & quarantine),
         },
         "combined": combine_scores(scores, iou_threshold),
-        "sequences": sequences,
+        "sequences": {seq.name: {k: v for k, v in score.items() if k != "_raw"}
+                      for seq, score in zip(evalset.sequences, scores, strict=True)},
     }
     report["summary"] = dict(report["combined"]["metrics"]) | {
         f"coverage.{k}": v for k, v in report["combined"]["coverage"].items()}
     return _clean(report)
+
+
+# Smaller is better for these.
+SPREAD_COUNTS = ("idsw_per_player_minute", "tracker_ids_per_gt_player")
+SPREAD_KEYS = ("HOTA", "AssA", "IDF1", *SPREAD_COUNTS)
+
+
+def _resampled(scores: Sequence[dict], weights: np.ndarray) -> dict[str, np.ndarray]:
+    """SPREAD_KEYS combined over the sequences, once per row of ``weights`` (how often each
+    sequence counts). A row of ones gives exactly ``combine_scores``."""
+
+    def total(values):
+        return weights @ np.asarray(list(values), float)
+
+    hota = [score["_raw"]["HOTA"] for score in scores]
+    identity = [score["_raw"]["Identity"] for score in scores]
+    tp = total(h["HOTA_TP"] for h in hota)
+    detections = tp + total(h["HOTA_FN"] for h in hota) + total(h["HOTA_FP"] for h in hota)
+    association = total(np.multiply(h["AssA"], h["HOTA_TP"]) for h in hota) / np.maximum(1, tp)
+    idtp = total(i["IDTP"] for i in identity)
+    errors = total(i["IDFP"] + i["IDFN"] for i in identity)
+    minutes = total(score["counts"]["player_minutes"] for score in scores)
+    covered = total(score["coverage"]["gt_players_covered"] for score in scores)
+    return {
+        "HOTA": np.sqrt(tp / np.maximum(1, detections) * association).mean(axis=1),
+        "AssA": association.mean(axis=1),
+        "IDF1": idtp / np.maximum(1, idtp + errors / 2),
+        "idsw_per_player_minute": total(s["_raw"]["CLEAR"]["IDSW"] for s in scores) / minutes,
+        "tracker_ids_per_gt_player": total(
+            s["coverage"]["tracker_ids_covering_gt"] for s in scores) / np.maximum(1, covered),
+    }
+
+
+def spread(scores: Sequence[dict], default: Sequence[dict], resamples: int = 2000) -> dict:
+    """How much the sequences agree: 95% intervals from resampling whole sequences, for each
+    value and for its difference to ``default`` on the same sequences."""
+    count = len(scores)
+    draws = np.random.default_rng(0).multinomial(count, np.full(count, 1 / count), resamples)
+    weights = np.vstack([np.ones(count), draws])
+    values, others = _resampled(scores, weights), _resampled(default, weights)
+    alone, alone_default = (_resampled(x, np.eye(count)) for x in (scores, default))
+    result = {}
+    for key in SPREAD_KEYS:
+        difference = values[key] - others[key]
+        better = alone[key] < alone_default[key] if key in SPREAD_COUNTS else (
+            alone[key] > alone_default[key])
+        result[key] = {
+            "value": values[key][0],
+            "interval": np.percentile(values[key][1:], [2.5, 97.5]),
+            "difference": difference[0],
+            "difference_interval": np.percentile(difference[1:], [2.5, 97.5]),
+            "better_in_sequences": int(better.sum()),
+            "sequences": count,
+        }
+    return _clean(result)
 
 
 # --------------------------------------------------------------------------- code state
@@ -743,8 +869,8 @@ def score_evalset(
 
 def _git(repo: Path, *args: str) -> str | None:
     try:
-        result = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True,
-                                timeout=60, check=False)
+        result = subprocess.run(["git", "--no-optional-locks", *args], cwd=repo,
+                                capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() if result.returncode == 0 else None
@@ -796,15 +922,25 @@ class Variant:
     name: str
     tracker: dict  # TrackerConfig overrides; {} = the pipeline default
     note: str = ""
+    known_pan: bool = False  # the window's own pan in place of the measured one
 
 
 VARIANTS = (
     Variant("ocsort", {}, "pipeline default (TrackerConfig())"),
-    Variant("botsort-reid", {"kind": "botsort", "appearance": True}),
+    Variant("ocsort-pan", {"pan_correction": True}),
+    Variant("ocsort-knownpan", {"pan_correction": True}, "only for sets made by `window`: what "
+            "a perfect measurement of the pan would give", known_pan=True),
+    Variant("botsort-reid", {"kind": "botsort"}),
     Variant("botsort-noreid", {"kind": "botsort", "appearance": False}),
-    Variant("deepocsort-reid", {"kind": "deepocsort", "appearance": True}),
+    Variant("deepocsort-reid", {"kind": "deepocsort"}),
+    Variant("strongsort-reid", {"kind": "strongsort"}),
+    Variant("hybridsort-reid", {"kind": "hybridsort"}),
+    Variant("hybridsort-noreid", {"kind": "hybridsort", "appearance": False}),
+    Variant("boosttrack-reid", {"kind": "boosttrack"}),
+    Variant("boosttrack-noreid", {"kind": "boosttrack", "appearance": False}),
 )
 STITCH_GAPS = (0.0, 1.0)
+VIEWS = (("standard", False), ("labeled_only", True))
 DETECTION_FILES = ("detections.jsonl", "video.json")
 
 
@@ -813,22 +949,19 @@ def detections_dir_for(root: Path, evalset: str, sequence: str) -> Path:
 
 
 def _check_cached_detections(directory: Path) -> dict:
-    """Return the Modal run's provenance; refuse detector settings unlike our defaults."""
+    """Return the detection run's provenance; refuse detector settings unlike our defaults."""
     from tracking.config import DetectorConfig
 
-    for name in DETECTION_FILES:
+    for name in (*DETECTION_FILES, "run.json"):
         if not (directory / name).is_file():
-            raise FileNotFoundError(f"{directory / name} missing; run detect-modal first")
-    run = json.loads((directory / "run.json").read_text("utf-8")) if (
-        directory / "run.json").is_file() else {}
-    provenance = run.get("provenance") or {}
-    detector = provenance.get("detector") or {}
+            raise FileNotFoundError(f"{directory / name} missing; run detect-local first")
+    provenance = json.loads((directory / "run.json").read_text("utf-8"))["provenance"]
+    detector = provenance["detector"]
     local = DetectorConfig().model_dump()
-    differs = sorted(k for k in local if k != "device" and k in detector
-                     and detector[k] != local[k])
+    differs = sorted(k for k in local if k != "device" and detector.get(k) != local[k])
     if differs:
         raise ValueError(f"{directory}: cached detections used non-default detector "
-                         f"settings {differs}; rerun detect-modal")
+                         f"settings {differs}; detect again")
     return {
         "directory": str(directory),
         "detections_sha256": sha256_file(directory / "detections.jsonl"),
@@ -840,17 +973,39 @@ def _check_cached_detections(directory: Path) -> dict:
     }
 
 
-def _run_variant(job: dict) -> dict:
-    """Worker: track one sequence with one tracker, stitching off and on, on CPU.
+def _finished(job: dict) -> dict | None:
+    """What an earlier run of exactly this job saved."""
+    path = Path(job["work"]) / "scores.json"
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text("utf-8"))
+    return record if record["job"] == job else None
 
-    Detection is replaced by a copy of the cached Modal detections; the pipeline's own
-    frame-count and timestamp checks then confirm they belong to this video.
+
+def _write_known_pan(video, detections, output, header, *configs) -> dict:
+    """Replaces the pipeline's measurement of the camera by what ``make_windows`` did."""
+    record = json.loads((Path(video).parent / "conversion.json").read_text("utf-8"))
+    left, frames = record["window_left"], []
+    for line in Path(detections).read_text("utf-8").splitlines():
+        n = json.loads(line)["frame_index"]
+        shift = float(left[max(n - 1, 0)] - left[n])
+        frames.append({
+            "frame_index": n, "timestamp_s": n / record["video_fps"], "inliers": 0,
+            "H": [[1, 0, shift], [0, 1, 0], [0, 0, 1]], "ok": n > 0, "reset": n == 0,
+        })
+    _write_json(output, {"motion_version": "known", "video": header["video"],
+                         "provenance": header["provenance"], "frames": frames})
+    return {}
+
+
+def _run_variant(job: dict) -> None:
+    """Worker: track one sequence with one tracker, stitching off and on, and score it.
+
+    Detection is replaced by a copy of the cached detections; the pipeline's own frame-count
+    and timestamp checks then confirm they belong to this video.
     """
-    from unittest import mock
-
     from tracking import pipeline
-    from tracking.config import DetectorConfig, PostprocessConfig, ShotConfig, TrackerConfig
-    from tracking.track import uses_reid
+    from tracking.config import DetectorConfig, PostprocessConfig, TrackerConfig
 
     work = Path(job["work"])
     work.mkdir(parents=True, exist_ok=True)
@@ -860,28 +1015,32 @@ def _run_variant(job: dict) -> dict:
         for name in DETECTION_FILES:
             shutil.copyfile(cached / name, Path(output) / name)
 
-    tracker = TrackerConfig(**job["tracker"])
+    replaced = {"_detect": copy_detections}
+    if job["known_pan"]:
+        replaced["compute_camera_motion"] = _write_known_pan
     outputs = {}
-    with mock.patch.object(pipeline, "_detect", copy_detections):
+    with unittest.mock.patch.multiple(pipeline, **replaced):
         for gap in job["stitch_gaps"]:
-            started = time.time()
-            result = pipeline.run_pipeline(
+            pipeline.run_pipeline(
                 Path(job["video"]), Path(job["weights"]), work,
-                DetectorConfig(device="cpu"), tracker, None, None,
-                shot_config=ShotConfig(),
+                DetectorConfig(device=job["device"]), TrackerConfig(**job["tracker"]),
                 postprocess_config=PostprocessConfig(stitch_max_gap_s=gap),
-                reid_weights=Path(job["reid"]) if uses_reid(tracker) else None,
-                preview=False,
+                reid_weights=Path(job["reid"]), preview=False,
             )
-            target = work / f"tracks-stitch{gap:g}.json"
-            shutil.copyfile(work / "tracks.json", target)
+            tracks = work / f"tracks-stitch{gap:g}.json"
+            shutil.copyfile(work / "tracks.json", tracks)
+            stats = json.loads((work / "track_stats.json").read_text("utf-8"))
+            seconds = stats["tracking_seconds"]
+            if job["tracker"].get("pan_correction"):
+                motion = json.loads((work / "motion_stats.json").read_text("utf-8"))
+                seconds += motion["motion_seconds"]
             outputs[f"{gap:g}"] = {
-                "tracks": str(target),
-                "tracking_seconds": round(result["tracking_seconds"], 2),
-                "wall_seconds": round(time.time() - started, 2),
-                "reused_tracking": result["reused_tracking"],
+                "frames": stats["frames"],
+                "tracking_seconds": seconds,
+                "scores": {view: score_sequence(job["gt"], tracks, drop_unlabeled_tracks=drop)
+                           for view, drop in VIEWS},
             }
-    return {"job": job["id"], "tracker": tracker.model_dump(), "outputs": outputs}
+    _write_json(work / "scores.json", {"job": job, "outputs": outputs})
 
 
 def compare(
@@ -894,87 +1053,99 @@ def compare(
     reid_weights: Path,
     variants: Sequence[Variant] = VARIANTS,
     stitch_gaps: Sequence[float] = STITCH_GAPS,
-    jobs: int = 2,
+    device: str = "cpu",
+    jobs: int = 1,
+    max_minutes: float | None = None,
     evalsets_dir: Path = EVALSETS_DIR,
     base_dir: Path = BACKEND_DIR,
     repo: Path = REPO_DIR,
     sequences_limit: int | None = None,
-) -> dict:
-    """Every variant x stitching on every sequence, from cached detections, on CPU."""
-    from tracking.config import TrackerConfig
+) -> dict | None:
+    """Every variant x stitching on every sequence, from cached detections.
 
-    if TrackerConfig().kind != "ocsort" or variants[0].tracker:
-        print("NOTE: the first variant is labelled the default; check TrackerConfig()")
-    state_before = code_state(repo)
-    evalsets = [load_tracking_evalset(n, evalsets_dir, base_dir) for n in evalset_names]
-    work_list, provenance = [], {}
-    for evalset in evalsets:
+    ``device`` is where the appearance model runs. Finished jobs are kept in ``work_root``, and
+    done again only if the code, the detections, the labels or the settings changed. Returns
+    None if ``max_minutes`` were up before all were done.
+    """
+    state = code_state(repo)
+    evalsets = []
+    for name in evalset_names:
+        evalset = load_tracking_evalset(name, evalsets_dir, base_dir)
+        evalset = replace(evalset, sequences=evalset.sequences[:sequences_limit])
         problems = verify_evalset(evalset)
         if problems:
-            raise ValueError(f"{evalset.name}: " + "; ".join(problems))
-        for seq in evalset.sequences[:sequences_limit]:
+            raise ValueError(f"{name}: " + "; ".join(problems))
+        evalsets.append(evalset)
+    provenance, todo = {}, {}
+    for evalset in evalsets:
+        for seq in evalset.sequences:
             cached = detections_dir_for(detections_root, evalset.name, seq.name)
-            provenance[f"{evalset.name}/{seq.name}"] = _check_cached_detections(cached)
+            found = _check_cached_detections(cached)
+            provenance[f"{evalset.name}/{seq.name}"] = found
             for variant in variants:
-                work_list.append({
-                    "id": f"{evalset.name}/{seq.name}/{variant.name}",
-                    "video": str(seq.video), "detections": str(cached),
+                todo[evalset.name, seq.name, variant.name] = {
+                    "video": str(seq.video), "gt": str(seq.gt), "detections": str(cached),
                     "work": str(Path(work_root) / evalset.name / seq.name / variant.name),
-                    "weights": str(weights), "reid": str(reid_weights),
-                    "tracker": variant.tracker, "stitch_gaps": list(stitch_gaps),
-                })
+                    "weights": str(weights), "reid": str(reid_weights), "device": device,
+                    "tracker": variant.tracker, "known_pan": variant.known_pan,
+                    "stitch_gaps": list(stitch_gaps),
+                    "detections_sha256": found["detections_sha256"],
+                    "gt_sha256": sha256_file(seq.gt), "source": state["source"]["sha256"],
+                }
     started = time.time()
-    results = {}
-    with ProcessPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futures = {pool.submit(_run_variant, job): job["id"] for job in work_list}
-        for done, future in enumerate(as_completed(futures), 1):
-            result = future.result()
-            results[result["job"]] = result
-            print(f"[{done}/{len(futures)}] {result['job']} "
-                  f"{time.time() - started:.0f}s", flush=True)
-    state_after = code_state(repo)
+    left = [job for job in todo.values() if _finished(job) is None]
+    done = len(todo) - len(left)
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        running = set()
+        while running or left:
+            if left and max_minutes and time.time() - started > 60 * max_minutes:
+                left = []
+            while left and len(running) < jobs:
+                running.add(pool.submit(_run_variant, left.pop(0)))
+            finished, running = wait(running, return_when=FIRST_COMPLETED)
+            for future in finished:
+                future.result()
+                done += 1
+                print(f"[{done}/{len(todo)}] {time.time() - started:.0f}s", flush=True)
+    if done < len(todo):
+        return None
     table = {}
     for evalset in evalsets:
-        seqs = evalset.sequences[:sequences_limit]
-        subset = TrackingEvalSet(**{**evalset.__dict__, "sequences": tuple(seqs)})
         table[evalset.name] = {}
+        default = {}
         for variant in variants:
+            records = [_finished(todo[evalset.name, seq.name, variant.name])
+                       for seq in evalset.sequences]
             for gap in stitch_gaps:
-                key = f"{variant.name}/stitch{gap:g}"
-
-                def tracks_for(seq, variant=variant, gap=gap, name=evalset.name):
-                    entry = results[f"{name}/{seq.name}/{variant.name}"]
-                    return Path(entry["outputs"][f"{gap:g}"]["tracks"])
-
-                entry = {}
-                for view, drop in (("standard", False), ("labeled_only", True)):
-                    report = score_evalset(subset, tracks_for, drop_unlabeled_tracks=drop)
+                outputs = [record["outputs"][f"{gap:g}"] for record in records]
+                entry = {"frames": sum(o["frames"] for o in outputs),
+                         "tracking_seconds": sum(o["tracking_seconds"] for o in outputs)}
+                for view, _ in VIEWS:
+                    scores = [output["scores"][view] for output in outputs]
+                    report = evalset_report(evalset, scores)
                     _write_json(Path(out_dir) / "reports" / evalset.name / view /
                                 f"{variant.name}-stitch{gap:g}.json", report)
-                    entry[view] = report["combined"]
-                entry["tracking_seconds"] = sum(
-                    results[f"{evalset.name}/{s.name}/{variant.name}"]["outputs"][f"{gap:g}"][
-                        "tracking_seconds"] for s in seqs)
-                table[evalset.name][key] = entry
+                    default.setdefault(view, scores)
+                    entry[view] = report["combined"] | {
+                        "spread": spread(scores, default[view])}
+                table[evalset.name][f"{variant.name}/stitch{gap:g}"] = entry
         # Cross-check: the OC-SORT tracks Modal wrote during detection, scored as-is.
         modal_tracks = {s.name: detections_dir_for(detections_root, evalset.name, s.name)
-                        / "tracks.json" for s in seqs}
+                        / "tracks.json" for s in evalset.sequences}
         if all(path.is_file() for path in modal_tracks.values()):
-            report = score_evalset(subset, modal_tracks)
+            report = score_evalset(evalset, modal_tracks)
             table[evalset.name]["modal-ocsort/stitch0"] = {"standard": report["combined"]}
     summary = {
         "kind": "external_tracker_comparison",
         "created_utc": _utc_now(),
         "warning": OTHER_DOMAIN_WARNING,
         "command": " ".join(sys.argv),
-        "code_state_before": state_before,
-        "code_state_after": state_after,
-        "code_changed_during_run": (state_before["source"]["sha256"]
-                                    != state_after["source"]["sha256"]),
+        "code_state": state,
+        "code_changed_during_run": source_hash()["sha256"] != state["source"]["sha256"],
         "variants": [v.__dict__ for v in variants],
         "stitch_gaps_s": list(stitch_gaps),
+        "reid_device": device,
         "detections": provenance,
-        "wall_seconds": round(time.time() - started, 1),
         "results": table,
     }
     _write_json(Path(out_dir) / "compare.json", summary)
@@ -1010,6 +1181,63 @@ def format_table(summary: dict) -> str:
                              + f" | {'' if seconds is None else f'{seconds:.0f}'} |")
             lines.append("")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- local detection
+
+
+class _Detected(Exception):
+    """Carries the provenance out of the pipeline once its detection stage is done."""
+
+
+def detect_on_laptop(
+    evalset_names: Sequence[str],
+    out_root: Path,
+    *,
+    weights: Path,
+    device: str = "0",
+    max_minutes: float | None = None,
+    evalsets_dir: Path = EVALSETS_DIR,
+    base_dir: Path = BACKEND_DIR,
+    sequences_limit: int | None = None,
+) -> dict:
+    """The pipeline's detection stage on this machine, one sequence after the other.
+
+    Writes ``detections.jsonl``, ``video.json`` and ``run.json`` to ``out_root/<set>/<seq>``,
+    which is what ``compare`` reads. Sequences that are already there are skipped. It stops
+    before tracking, so the graphics card is held no longer than needed.
+    """
+    from tracking import pipeline
+    from tracking.config import DetectorConfig
+
+    def stop(video, output, tracker, shots, decode, detector, header, *args, **kwargs):
+        raise _Detected(header["provenance"])
+
+    started = time.time()
+    summary = {"done": {}, "left": []}
+    for name in evalset_names:
+        evalset = load_tracking_evalset(name, evalsets_dir, base_dir)
+        problems = verify_evalset(evalset)
+        if problems:
+            raise ValueError(f"{name}: " + "; ".join(problems))
+        for seq in evalset.sequences[:sequences_limit]:
+            if max_minutes and time.time() - started > 60 * max_minutes:
+                summary["left"].append(f"{name}/{seq.name}")
+                continue
+            target = detections_dir_for(out_root, name, seq.name)
+            try:
+                with unittest.mock.patch.object(pipeline, "_track", stop):
+                    pipeline.run_pipeline(seq.video, weights, target,
+                                          DetectorConfig(device=device), preview=False)
+            except _Detected as detected:
+                info = json.loads((target / "video.json").read_text("utf-8"))
+                _write_json(target / "run.json", {
+                    "frames": info["frame_count"], "detections": info["detection_count"],
+                    "detection_seconds": info["detection_seconds"],
+                    "provenance": detected.args[0],
+                })
+                summary["done"][f"{name}/{seq.name}"] = info["detection_seconds"]
+    return summary
 
 
 # --------------------------------------------------------------------------- Modal detection
@@ -1169,7 +1397,7 @@ def prepare_teamtrack(
         "Third-party human labels (labels_status: external), NOT our own corrected labels.\n"
         "Scores are other-domain diagnostics; regenerate with\n"
         "  python -m tracking.external_gt prepare-teamtrack\n"
-        "The group must be listed in quarantine.yaml (pending; see TRACKER_EVAL.md)."
+        "The group is held out in quarantine.yaml: never train on it."
     )
     target = Path(evalsets_dir) / "ext-teamtrack-fisheye.yaml"
     target.write_text(_manifest_text(header, payload), encoding="utf-8")
@@ -1257,11 +1485,159 @@ def prepare_trackid3x3(
         "Scores are other-domain diagnostics; regenerate with\n"
         f"  python -m tracking.external_gt prepare-trackid3x3 --subset {subset}"
         + (f" --transcode-height {transcode_height}" if transcode_height else "") + "\n"
-        "The groups must be listed in quarantine.yaml (pending; see TRACKER_EVAL.md)."
+        "The groups are held out in quarantine.yaml: never train on them."
     )
     target = Path(evalsets_dir) / f"{name}.yaml"
     target.write_text(_manifest_text(header, payload), encoding="utf-8")
     return target
+
+
+# --------------------------------------------------------------------------- derived sets
+
+WINDOW = (1920, 1080)
+# A person counts as visible with at least this share of the box inside the window. A detector
+# finds a half-hidden person at the edge of the picture; less than that is a matter of luck.
+MIN_INSIDE = 0.5
+
+
+@dataclass(frozen=True)
+class Operator:
+    """Somebody who turns the camera after the play. Pixels of the panorama and seconds."""
+
+    delay: float  # until they react
+    dead_zone: float  # the play may be this far from the middle before they start to turn
+    max_speed: float
+    max_accel: float
+
+
+# "normal" is close to the auto-tracking camera that filmed our own game g001 (measured with
+# tracking/motion.py: still half of the time, 310 px/s at the 95th percentile, 530 at most).
+# "fast" waits longer and then hurries: about twice as quick. "still" never turns: the control.
+PANS = {
+    "still": None,
+    "normal": Operator(delay=0.3, dead_zone=250, max_speed=500, max_accel=600),
+    "fast": Operator(delay=0.5, dead_zone=400, max_speed=1500, max_accel=3000),
+}
+
+
+def follow_play(centres: np.ndarray, fps: float, width: int, operator: Operator | None):
+    """Left edge of the window in every frame, in whole pixels.
+
+    ``centres`` is the middle of the play, the mean x of the labeled players, per frame.
+    """
+    half = WINDOW[0] / 2
+    size = round(fps / 2) | 1
+    smooth = np.convolve(np.pad(centres, size // 2, mode="edge"), np.ones(size) / size, "valid")
+    smooth = np.clip(smooth, half, width - half)
+    if operator is None:
+        return np.full(len(smooth), round(np.median(smooth) - half))
+    late = round(operator.delay * fps)
+    seen = np.concatenate([np.full(late, smooth[0]), smooth])[:len(smooth)]
+    position, speed, turning = seen[0], 0.0, False
+    path = []
+    for target in seen:
+        error = target - position
+        # Once turning, they go on until the play is back in the middle.
+        turning = abs(error) > (operator.dead_zone / 10 if turning else operator.dead_zone)
+        # Slow enough to stop in time.
+        wanted = min(operator.max_speed, math.sqrt(operator.max_accel * abs(error)))
+        wanted = math.copysign(wanted, error) if turning else 0.0
+        step = operator.max_accel / fps
+        speed += min(max(wanted - speed, -step), step)
+        position = min(max(position + speed / fps, half), width - half)
+        path.append(round(position - half))
+    return np.array(path)
+
+
+def window_labels(rows: np.ndarray, left: np.ndarray) -> tuple[list[tuple], int]:
+    """MOT rows seen through the window, cut to it, and how many boxes were left out."""
+    x1 = rows[:, 2] - left[rows[:, 0].astype(int) - 1]
+    visible = np.clip(x1 + rows[:, 4], 0, WINDOW[0]) - np.clip(x1, 0, WINDOW[0])
+    keep = visible >= MIN_INSIDE * rows[:, 4]
+    result = [
+        (int(row[0]), int(row[1]), max(x, 0.0), row[3], w, row[5], 1, MOT_PLAYER_CLASS, 1)
+        for row, x, w in zip(rows[keep], x1[keep], visible[keep])
+    ]
+    return result, int((~keep).sum())
+
+
+def _write_derived(evalset: TrackingEvalSet, name: str, out: Path, sequences, description) -> Path:
+    manifest = Path(out) / "evalsets" / f"{name}.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(_manifest_text(
+        f"Derived from {evalset.name} by tracking/external_gt.py. Scratch: don't commit.",
+        {"name": name, "kind": "tracking", "labels_status": LABELS_EXTERNAL,
+         "labels_source": evalset.labels_source, "source": evalset.source,
+         "description": description, "domain": evalset.domain,
+         "groups": list(evalset.groups), "sequences": sequences},
+    ), encoding="utf-8")
+    return manifest
+
+
+def _derived_sequence(seq: TrackingSequence, name: str, folder: Path, rows, info: dict) -> dict:
+    video = folder / "video.mp4"
+    record = write_external_gt(
+        rows, folder, sequence=name, source=seq.name, input_path=seq.gt, info=info, video=video,
+        video_info=probe_video(video, count_frames=True),
+    )
+    return {"name": name, "group": seq.group, "video": str(video.resolve()),
+            "video_sha256": record["video_sha256"], "gt": str((folder / "gt/gt.txt").resolve()),
+            "gt_sha256": record["gt_sha256"]}
+
+
+def make_windows(
+    evalset_name: str, out: Path, pan: str, evalsets_dir: Path = EVALSETS_DIR,
+    base_dir: Path = BACKEND_DIR, sequences_limit: int | None = None,
+) -> Path:
+    """The set filmed through a window that follows the play; returns the new manifest."""
+    evalset = load_tracking_evalset(evalset_name, evalsets_dir, base_dir)
+    name, sequences = f"{evalset.name}-{pan}", []
+    for seq in evalset.sequences[:sequences_limit]:
+        folder = Path(out) / name / seq.name
+        rows = np.loadtxt(seq.gt, delimiter=",", ndmin=2)
+        info = probe_video(seq.video, count_frames=True)
+        middle = rows[:, 2] + rows[:, 4] / 2
+        frames = np.arange(1, info.frames + 1)
+        labeled = np.unique(rows[:, 0])
+        centres = np.interp(frames, labeled, [middle[rows[:, 0] == f].mean() for f in labeled])
+        left = follow_play(centres, info.fps, info.width, PANS[pan])
+        _encode(seq.video, folder / "video.mp4", WINDOW, lambda n, frame, left=left:
+                frame.to_ndarray(format="bgr24")[:, left[n]:left[n] + WINDOW[0]])
+        kept, dropped = window_labels(rows, left)
+        speed = np.abs(np.diff(left[::round(info.fps / 5)])) * 5
+        sequences.append(_derived_sequence(seq, seq.name, folder, kept, {
+            "window_left": left, "boxes_outside": dropped,
+            "speed_px_per_s": {str(q): float(np.percentile(speed, q)) for q in (50, 90, 95, 100)},
+        }))
+    return _write_derived(evalset, name, out, sequences,
+                          f"A {WINDOW[0]}x{WINDOW[1]} window over {evalset.name}, pan: {pan}.")
+
+
+def make_excerpts(
+    evalset_name: str, out: Path, clips: int = 5, seconds: float = 30,
+    evalsets_dir: Path = EVALSETS_DIR, base_dir: Path = BACKEND_DIR,
+    sequences_limit: int | None = None,
+) -> Path:
+    """``clips`` short clips spread evenly over each film; returns the new manifest."""
+    evalset = load_tracking_evalset(evalset_name, evalsets_dir, base_dir)
+    name, sequences = f"{evalset.name}-excerpts", []
+    for seq in evalset.sequences[:sequences_limit]:
+        rows = np.loadtxt(seq.gt, delimiter=",", ndmin=2)
+        info = probe_video(seq.video)
+        count, last = round(seconds * info.fps), int(rows[:, 0].max())
+        for number in range(clips):
+            first = round((last - count) * (number + 0.5) / clips)
+            folder = Path(out) / name / f"{seq.name}-{number}"
+            _encode(seq.video, folder / "video.mp4", (info.width, info.height),
+                    lambda n, frame: frame.to_ndarray(format="bgr24"), first=first, count=count)
+            inside = rows[(rows[:, 0] > first) & (rows[:, 0] <= first + count)]
+            sequences.append(_derived_sequence(
+                seq, f"{seq.name}-{number}", folder,
+                [(int(r[0]) - first, int(r[1]), *r[2:6], 1, MOT_PLAYER_CLASS, 1) for r in inside],
+                {"first_frame": first},
+            ))
+    return _write_derived(evalset, name, out, sequences,
+                          f"{clips} clips of {seconds:g} s from each film of {evalset.name}.")
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1300,6 +1676,31 @@ def main(argv: Sequence[str] | None = None):
     score.add_argument("--evalsets-dir", type=Path, default=EVALSETS_DIR)
     score.add_argument("--base-dir", type=Path, default=BACKEND_DIR)
 
+    for name, text in (("excerpts", "Short clips spread over each film of a set"),
+                       ("window", "A moving 1920x1080 window over a wider set")):
+        derived = commands.add_parser(name, help=text)
+        derived.add_argument("--evalset", required=True)
+        derived.add_argument("--out", type=Path, required=True, help="Outside the repo")
+        derived.add_argument("--limit", type=int, help="First N sequences (smoke test)")
+        derived.add_argument("--evalsets-dir", type=Path, default=EVALSETS_DIR)
+        derived.add_argument("--base-dir", type=Path, default=BACKEND_DIR)
+        if name == "window":
+            derived.add_argument("--pan", choices=PANS, required=True)
+        else:
+            derived.add_argument("--clips", type=int, default=5, help="Per film")
+            derived.add_argument("--seconds", type=float, default=30)
+
+    local = commands.add_parser("detect-local", help="Detection once per sequence, on this GPU")
+    local.add_argument("--evalset", required=True, action="append")
+    local.add_argument("--out", type=Path, required=True)
+    local.add_argument("--weights", type=Path, default=TRACKING_DIR / "weights" /
+                       "players-v1.pt")
+    local.add_argument("--device", default="0")
+    local.add_argument("--max-minutes", type=float, help=f"Exit code {MORE_TO_DO} if work is left")
+    local.add_argument("--limit", type=int, help="First N sequences per set (smoke test)")
+    local.add_argument("--evalsets-dir", type=Path, default=EVALSETS_DIR)
+    local.add_argument("--base-dir", type=Path, default=BACKEND_DIR)
+
     modal_cmd = commands.add_parser("detect-modal", help="Detection once per sequence (L4)")
     modal_cmd.add_argument("--evalset", required=True, action="append")
     modal_cmd.add_argument("--out", type=Path, required=True)
@@ -1311,7 +1712,7 @@ def main(argv: Sequence[str] | None = None):
     modal_cmd.add_argument("--evalsets-dir", type=Path, default=EVALSETS_DIR)
     modal_cmd.add_argument("--base-dir", type=Path, default=BACKEND_DIR)
 
-    cmp_cmd = commands.add_parser("compare", help="All tracker variants from cached detections")
+    cmp_cmd = commands.add_parser("compare", help="Rank trackers from cached detections")
     cmp_cmd.add_argument("--evalset", required=True, action="append")
     cmp_cmd.add_argument("--detections", type=Path, required=True)
     cmp_cmd.add_argument("--work", type=Path, required=True)
@@ -1320,8 +1721,13 @@ def main(argv: Sequence[str] | None = None):
                          "players-v1.pt")
     cmp_cmd.add_argument("--reid-weights", type=Path, default=TRACKING_DIR / "weights" /
                          "reid" / "osnet_x0_25_msmt17.pt")
-    cmp_cmd.add_argument("--variant", action="append", choices=[v.name for v in VARIANTS])
-    cmp_cmd.add_argument("--jobs", type=int, default=2)
+    cmp_cmd.add_argument("--variant", action="append", required=True,
+                         choices=[v.name for v in VARIANTS],
+                         help="Repeat for more; differences are to the first in the list")
+    cmp_cmd.add_argument("--device", default="cpu", help="For the appearance model")
+    cmp_cmd.add_argument("--jobs", type=int, default=1, help="1 to 3 GB of memory each")
+    cmp_cmd.add_argument("--max-minutes", type=float,
+                         help=f"Exit code {MORE_TO_DO} if work is left")
     cmp_cmd.add_argument("--limit", type=int, help="First N sequences per set (smoke test)")
     cmp_cmd.add_argument("--repo", type=Path, default=REPO_DIR, help="git repo for code state")
     cmp_cmd.add_argument("--evalsets-dir", type=Path, default=EVALSETS_DIR)
@@ -1353,17 +1759,34 @@ def main(argv: Sequence[str] | None = None):
         print(report["warning"])
         _print({k: report["summary"].get(k) for k in ("HOTA", "IDF1", "MOTA", "IDSW",
                                                        "idsw_per_player_minute")})
+    elif args.command == "window":
+        _print({"manifest": make_windows(args.evalset, args.out, args.pan, args.evalsets_dir,
+                                         args.base_dir, args.limit)})
+    elif args.command == "excerpts":
+        _print({"manifest": make_excerpts(args.evalset, args.out, args.clips, args.seconds,
+                                          args.evalsets_dir, args.base_dir, args.limit)})
+    elif args.command == "detect-local":
+        summary = detect_on_laptop(args.evalset, args.out, weights=args.weights,
+                                   device=args.device, max_minutes=args.max_minutes,
+                                   evalsets_dir=args.evalsets_dir, base_dir=args.base_dir,
+                                   sequences_limit=args.limit)
+        _print(summary)
+        if summary["left"]:
+            raise SystemExit(MORE_TO_DO)
     elif args.command == "detect-modal":
         _print(detect_on_modal(args.evalset, args.out, weights=args.weights,
                                environment=args.env, max_containers=args.max_containers,
                                evalsets_dir=args.evalsets_dir, base_dir=args.base_dir,
                                sequences_limit=args.limit))
     else:
-        variants = [v for v in VARIANTS if not args.variant or v.name in args.variant]
+        variants = [v for v in VARIANTS if v.name in args.variant]
         summary = compare(args.evalset, args.detections, args.work, args.out,
                           weights=args.weights, reid_weights=args.reid_weights,
-                          variants=variants, jobs=args.jobs, evalsets_dir=args.evalsets_dir,
+                          variants=variants, device=args.device, jobs=args.jobs,
+                          max_minutes=args.max_minutes, evalsets_dir=args.evalsets_dir,
                           base_dir=args.base_dir, repo=args.repo, sequences_limit=args.limit)
+        if summary is None:
+            raise SystemExit(MORE_TO_DO)
         print(format_table(summary))
 
 

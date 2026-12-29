@@ -1,0 +1,23 @@
+# Player detector we may ship: only the user's own film (g001, game 1). No NBA frames, no streamed
+# game. The start weights are COCO's (see train.yaml).
+#
+# Run from backend/:  python -m tracking.training recipe tracking/train_requests/shippable
+classes: [player, referee]  # ball boxes of the 1080p film are dropped, they are for the ball model
+license: own footage; shipping needs the consent of the teams on film (minors)
+source_version: g001 game 1
+# Val picks best.pt and the threshold for the gates. A single block at the end would show only the
+# last minutes of the game, with their fouls and timeouts; four show all of it. A fifth of about
+# 300 frames holds some 700 players: enough for a threshold, not for telling two models apart.
+val_fraction: 0.2
+val_blocks: 4
+inputs:
+  - group: g001-a
+    labels:
+      - ~/nextup-data/labeling/g001-batch1-ball/g001-a/corrected
+      - ~/nextup-data/labeling/g001-batch1-ball/g001-a
+    images: ~/nextup-data/labeling/g001-batch1-ball/g001-a/images
+  - group: g001-c
+    labels:
+      - ~/nextup-data/labeling/g001-batch2/g001-c/corrected
+      - ~/nextup-data/labeling/g001-batch2/g001-c
+    images: ~/nextup-data/labeling/g001-batch2/g001-c/images

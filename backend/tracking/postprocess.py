@@ -280,7 +280,10 @@ def interpolate(
         start, end = np.asarray(box, float), np.asarray(next_box, float)
         for missing in range(position + 1, next_position):
             weight = (times[missing] - times[position]) / span
-            filled = tuple(float(v) for v in (1 - weight) * start + weight * end)
+            blended = (1 - weight) * start + weight * end
+            # Rounding must not push a box that rests on the picture's edge past it.
+            blended = np.clip(blended, np.minimum(start, end), np.maximum(start, end))
+            filled = tuple(float(v) for v in blended)
             out.append((missing, filled, 0.0, class_id, False))
     return out
 

@@ -8,7 +8,7 @@ so only that stage and the stages after it are recomputed.
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # v2: frames are turned upright by the angle a phone stores with its video.
 # v3: times are the file's own, like a browser's, not counted from the first picture.
@@ -17,9 +17,11 @@ DECODE_VERSION = "pyav-v3"
 DETECT_VERSION = "people-v3"
 # v3: class-agnostic tracking of all people, tentative observations recorded,
 # selectable BoxMOT tracker, tracker reset at shot cuts, tracks_raw.json output.
-TRACK_VERSION = "tracker-v3"
+# v4: optional pan correction; results without it are those of v3.
+TRACK_VERSION = "tracker-v4"
 # Role vote, backfill, stitching, interpolation, short-track removal, preview.
-POSTPROCESS_VERSION = "postprocess-v2"
+# v3: a filled-in box can no longer be rounded past the edge of the picture.
+POSTPROCESS_VERSION = "postprocess-v3"
 SCHEMA_VERSION = "1.1"
 WEIGHTS_DIR = Path(__file__).resolve().parent / "weights"
 DEFAULT_WEIGHTS = WEIGHTS_DIR / "players-v1.pt"
@@ -63,6 +65,17 @@ class TrackerConfig(BaseModel):
     # Use ReID embeddings where the tracker supports toggling them.
     appearance: bool = True
     reid_weights: str = Field(default=DEFAULT_REID_WEIGHTS, pattern=r"^[A-Za-z0-9_.-]+\.pt$")
+    # Take the camera's own movement out of the boxes before association, so that a pan
+    # doesn't look like everybody running. Boxes in the output stay as detected.
+    pan_correction: bool = False
+
+    @model_validator(mode="after")
+    def corrects_pans_only_without_pictures(self):
+        # The others also look at the picture, or estimate the camera themselves; moved
+        # boxes would no longer lie on the people in it.
+        if self.pan_correction and self.kind != "ocsort":
+            raise ValueError("pan_correction works only with the ocsort tracker")
+        return self
 
 
 class ShotConfig(BaseModel):
@@ -223,7 +236,8 @@ class PossessionConfig(BaseModel):
 # one H per processed frame (previous frame -> current frame), reset at shot cuts,
 # measured against keyframes so chained steps do not drift.
 # v2: overlay detection blurs before measuring the pan, so a sharp logo cannot hide it.
-MOTION_VERSION = "klt-keyframe-homography-v2"
+# v3: overlays are looked for in upright frames, spread over the film whatever time it starts at.
+MOTION_VERSION = "klt-keyframe-homography-v3"
 
 
 class MotionConfig(BaseModel):

@@ -21,7 +21,8 @@ Classes: a canonical-order subset (default `basketball,hoop`), compacted to 0..n
 taxonomy.py prescribes, so this dataset's `names` list is authoritative.
 
 Splits: E-BARD keeps its whole-game train/val/test split. Own-footage frames go to train
-only, and quarantined groups are refused. Label quality follows datasets/common.py:
+only. Each must be in batch.json and its film must show a training group at that time.
+Label quality follows datasets/common.py:
 E-BARD is `public`; own footage is detected from import.json / batch.json, and anything
 below `corrected` needs --allow-uncorrected and makes the dataset unpromotable.
 
@@ -29,8 +30,11 @@ LICENSE: E-BARD frames are NBA broadcast footage with unresolved rights. Weights
 on this dataset are internal-use only, the same as players-v1 (sources.yaml).
 
     python -m tracking.datasets.ball --output ../datasets/ball/ball_v1
-    python -m tracking.datasets.ball --output ../datasets/ball/ball_v2 \\
-        --own ../datasets/own/labeling/g001-batch2/g001-a --own ...
+    python -m tracking.datasets.ball --output ../datasets/ball/ball_v2 --classes basketball \\
+        --own ~/nextup-data/labeling/g001-batch1-ball/g001-a --own ...
+
+--own takes a labeling batch. Its corrected/ folder is used as soon as it is there, and frames
+whose labelers didn't look for every class of the dataset are refused.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ import argparse
 import json
 import shutil
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -53,7 +58,9 @@ from tracking.datasets.common import (
     worst_label_quality,
     write_manifest,
 )
-from tracking.datasets.taxonomy import output_ids, parse_class_list
+from tracking.datasets.taxonomy import CANONICAL_CLASSES, output_ids, parse_class_list
+from tracking.footage import Footage, load_footage
+from tracking.labeling import corrected_import
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EBARD_FULL = REPO_ROOT / "datasets" / "ebard" / "full_v1"
@@ -127,7 +134,7 @@ def crop_labels(
     return rows
 
 
-def read_labels(path: Path, names: list[str], width: int, height: int):
+def read_labels(path: Path, names: Sequence[str], width: int, height: int):
     """(class names, (N, 4) pixel xyxy) from a YOLO label file."""
     classes, boxes = [], []
     if path.is_file():
@@ -190,16 +197,46 @@ def build(
     seed: int = 42,
     allow_uncorrected: bool = False,
     overwrite: bool = False,
+    footage: Footage | None = None,
 ) -> dict:
     import cv2
 
     from tracking.ball_detect import inference_scale
     from tracking.config import BallDetectConfig
     from tracking.datasets.common import parse_frame_stem
-    from tracking.datasets.own_footage import detect_label_quality
-    from tracking.labeling import load_quarantine
+    from tracking.datasets.own_footage import batch_times, detect_label_quality
 
     classes = parse_class_list(",".join(classes))
+    footage = footage or load_footage()
+    # Every input is checked before the output is touched, so a refusal costs nothing.
+    batches: dict[str, tuple] = {}
+    for root in map(Path, own):
+        root = root.expanduser().resolve()
+        if root.name == "corrected":
+            root = root.parent
+        labels_root = root / "corrected" if (root / "corrected" / "labels").is_dir() else root
+        if root.name in batches:
+            raise ValueError(f"A batch named {root.name} is given twice")
+        quality = detect_label_quality(labels_root)
+        if quality != "corrected" and not allow_uncorrected:
+            raise ValueError(
+                f"{labels_root} labels are {quality!r}, not corrected; correct them (python -m "
+                f"tracking.review.frames --batch {root}), or pass --allow-uncorrected (dataset becomes unpromotable)")
+        # These names only say what was looked for. The ids in the files are canonical.
+        record = corrected_import(labels_root / "labels")
+        names = record["export_names"] if record else dataset_names(load_data_yaml(root))
+        if unlabeled := sorted(set(classes) - set(names)):
+            raise ValueError(f"{labels_root}: nobody labeled {unlabeled} there, so its pictures "
+                             "would teach that there are none. Leave them out of --classes")
+        paths = sorted((root / "images").glob("*.jpg"))
+        if missing := [path.stem for path in paths
+                       if not (labels_root / "labels" / f"{path.stem}.txt").is_file()]:
+            raise ValueError(f"{labels_root}: images without labels {missing[:5]} (an empty "
+                             ".txt means no objects)")
+        listed = batch_times(root / "batch.json", [path.stem for path in paths], footage)
+        if unlisted := [path.name for path in paths if path.stem not in listed]:
+            raise ValueError(f"{unlisted[:5]} are not in {root / 'batch.json'}")
+        batches[root.name] = root, labels_root, quality, paths
     output = Path(output)
     if output.exists():
         if not overwrite:
@@ -231,26 +268,15 @@ def build(
             "label_quality": "public",
             "variants": list(variants),
         }
-    quarantine = load_quarantine()
     detect_config = BallDetectConfig()
-    for root in map(Path, own):
-        quality = detect_label_quality(root)
-        if quality != "corrected" and not allow_uncorrected:
-            raise ValueError(
-                f"{root} labels are {quality!r}, not corrected; correct them in CVAT and run "
-                "labeling import-cvat, or pass --allow-uncorrected (dataset becomes unpromotable)")
-        names = dataset_names(load_data_yaml(root))
-        if "basketball" not in names:
-            raise ValueError(f"{root} is not ball-labeled (classes {names})")
+    for name, (root, labels_root, quality, paths) in batches.items():
         used = Counter()
-        for path in sorted((root / "images").glob("*.jpg")):
+        for path in paths:
             group, _ = parse_frame_stem(path.stem)
-            if group in quarantine:
-                raise ValueError(f"{path.name}: group {group!r} is quarantined (eval only)")
             image = cv2.imread(str(path))
             height, width = image.shape[:2]
-            frame_names, boxes = read_labels(root / "labels" / f"{path.stem}.txt", names,
-                                             width, height)
+            frame_names, boxes = read_labels(labels_root / "labels" / f"{path.stem}.txt",
+                                             CANONICAL_CLASSES, width, height)
             scale = inference_scale(height, detect_config)
             if scale != 1:
                 image = cv2.resize(image, (round(width * scale), round(height * scale)),
@@ -258,7 +284,7 @@ def build(
             _emit(writer, "train", path.stem, image, frame_names, boxes * scale, crop,
                   negatives, rng)
             used[group] += 1
-        sources[f"own:{root.name}"] = {"path": str(root), "label_quality": quality,
+        sources[f"own:{name}"] = {"path": str(root), "label_quality": quality,
                                        "frames": dict(used), "inference_scale_rule":
                                        f"min_height {detect_config.min_height}"}
     if not writer.images["train"]:
@@ -281,6 +307,8 @@ def build(
                    "rights (sources.yaml); no shipped weights without legal sign-off"
                    if "ebard" in sources else None,
         "split_policy": "E-BARD whole-game splits; own footage train only; quarantine enforced",
+        "groups": {"train": sorted({group for source in sources.values()
+                                    for group in source.get("frames", ())})},
         "images": dict(writer.images),
         "boxes": {split: dict(c) for split, c in writer.counts.items() if c},
     }
@@ -296,7 +324,7 @@ def main(argv=None) -> dict:
     parser.add_argument("--ebard", type=Path, default=EBARD_FULL)
     parser.add_argument("--no-ebard", action="store_true")
     parser.add_argument("--own", type=Path, action="append", default=[],
-                        help="Own-footage folder with images/, labels/, data.yaml")
+                        help="Labeling batch (its corrected/ labels are used if they exist)")
     parser.add_argument("--classes", default=",".join(DEFAULT_CLASSES))
     parser.add_argument("--crop", type=int, default=640)
     parser.add_argument("--variants", default=",".join(VARIANTS))

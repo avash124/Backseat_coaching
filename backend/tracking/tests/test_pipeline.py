@@ -3,6 +3,7 @@ from fractions import Fraction
 from types import MappingProxyType
 
 import av
+import cv2
 import numpy as np
 import pytest
 
@@ -16,6 +17,7 @@ from tracking.config import (
     TrackerConfig,
 )
 from tracking.court import CourtConfig
+from tracking.motion import CameraMotion
 from tracking.schemas import RawTracksArtifact, TracksArtifact
 
 NO_CLEANUP = PostprocessConfig(min_track_s=0, stitch_max_gap_s=0, interpolate_max_gap_s=0)
@@ -288,3 +290,112 @@ def test_reid_checkpoint_hash_is_part_of_the_tracking_key(sample_run, monkeypatc
         pipeline.run_pipeline(
             video, weights, output, tracker_config=config, reid_weights=weights
         )
+
+
+@pytest.fixture
+def panning_run(tmp_path, monkeypatch):
+    """40 frames of a camera that starts to pan at frame 5, 14 px per frame, then a cut to
+    another view. People stand all along the floor, and the detector finds everyone in view."""
+    rng = np.random.default_rng(0)
+
+    def hall(width):
+        noise = cv2.GaussianBlur(rng.integers(0, 256, (180, width, 3), np.uint8), (0, 0), 2)
+        return cv2.normalize(noise, None, 0, 255, cv2.NORM_MINMAX)
+
+    wide, other = hall(900), hall(320) // 4 + 180
+    lefts = [14 * max(0, k - 5) for k in range(40)]
+    images = [wide[:, left : left + 320].copy() for left in lefts] + [other] * 10
+    rows = []
+    for left in [*lefts, *[0] * 10]:
+        x = np.arange(20, 900, 60) - left
+        x = x[(x > 0) & (x < 300)]
+        n = len(x)
+        rows.append(
+            np.column_stack(
+                (x, np.full(n, 60), x + 20, np.full(n, 130), np.full(n, 0.9), np.zeros(n),
+                 np.full(n, 0.9), np.zeros(n))
+            ).astype(np.float32)
+        )
+
+    class Detector(FakeDetector):
+        def detect(self, image):
+            self.index += 1
+            return rows[self.index]
+
+    video, weights = tmp_path / "pan.mp4", tmp_path / "weights.pt"
+    write_video(video, images, [k / 30 for k in range(50)])
+    weights.write_bytes(b"stub")
+    monkeypatch.setattr(pipeline, "PersonDetector", Detector)
+
+    def run(name="run", shots=0.2, **tracker):
+        output = tmp_path / name
+        result = pipeline.run_pipeline(
+            video,
+            weights,
+            output,
+            tracker_config=TrackerConfig(min_hits=1, **tracker),
+            shot_config=ShotConfig(threshold=shots, min_shot_seconds=0.5),
+            preview=False,
+        )
+        return output, result
+
+    return run, rows
+
+
+def test_pan_correction_keeps_ids_and_reports_the_detected_boxes(panning_run):
+    run, rows = panning_run
+
+    def ids_per_person(output):
+        frames = json.loads((output / "tracks_raw.json").read_text())["frames"][:40]
+        people = {}
+        for k, frame in enumerate(frames):
+            for box in frame["tracks"]:
+                place = round(box["bbox_xyxy"][0] + 14 * max(0, k - 5))
+                people.setdefault(place, set()).add(box["track_id"])
+        return people
+
+    plain, _ = run("plain")
+    assert not list(plain.glob("*motion*"))
+    assert any(len(ids) > 1 for ids in ids_per_person(plain).values())
+
+    output, result = run("corrected", pan_correction=True)
+    assert result["provenance"]["camera_motion_sha256"]
+    people = ids_per_person(output)
+    assert len(people) >= 12 and all(len(ids) == 1 for ids in people.values())
+    raw = RawTracksArtifact.model_validate_json((output / "tracks_raw.json").read_text())
+    for frame, detected in zip(raw.frames, rows, strict=True):
+        assert frame.tracks
+        # Somebody who just walked in is reported from their second frame on.
+        assert {box.bbox_xyxy for box in frame.tracks} <= {
+            tuple(row[:4]) for row in detected.tolist()
+        }
+    # The tracker and the chain of camera movement start again at the same frame.
+    motion = CameraMotion.load(output / "camera_motion.json")
+    cuts = json.loads((output / "track_stats.json").read_text())["shot_cuts"]
+    assert [cut["frame_index"] for cut in cuts] == [40]
+    assert [f.frame_index for f in motion.frames if f.reset] == [0, 40]
+    ids = [{box.track_id for box in frame.tracks} for frame in raw.frames]
+    assert not set.union(*ids[:40]) & set.union(*ids[40:])
+
+
+def test_camera_motion_is_cached_by_what_it_depends_on(panning_run, monkeypatch):
+    run, _ = panning_run
+    measured = []
+    measure = pipeline.compute_camera_motion
+    monkeypatch.setattr(
+        pipeline, "compute_camera_motion", lambda *args: measured.append(1) or measure(*args)
+    )
+    run()
+    assert not measured
+    run(pan_correction=True)
+    assert len(measured) == 1
+    _, result = run(pan_correction=True)
+    assert result["reused_tracking"] and len(measured) == 1
+    # A tracker setting tracks again with the same motion; other cuts need another chain.
+    _, result = run(pan_correction=True, max_age=10)
+    assert not result["reused_tracking"] and len(measured) == 1
+    run(pan_correction=True, shots=0.9)
+    assert len(measured) == 2
+    monkeypatch.setattr(pipeline, "MOTION_VERSION", "klt-next")
+    _, result = run(pan_correction=True, shots=0.9)
+    assert not result["reused_tracking"] and len(measured) == 3

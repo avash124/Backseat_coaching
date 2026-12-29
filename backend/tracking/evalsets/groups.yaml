@@ -1,19 +1,20 @@
-# Group registry: the source footage each group id covers.
+# Group registry: the source footage each group id covers. Read by tracking/footage.py, which
+# refuses a group that isn't listed here, a film that isn't the group's, times outside its span,
+# and two groups that show the same footage. So a typo can't pull held-out frames into training.
 #
-# `python -m tracking.labeling sample` refuses to sample a registered group from a different
-# video (by sha256) or outside its time span, so a typo cannot pull eval frames into a
-# training batch. Times are seconds from the first decoded frame. start_s is inclusive and
-# end_s exclusive; null means the end of the video. Frame ranges are 0-based decoded frame
-# indices (inclusive), listed for humans.
-#
-# Game g001: "Basketball Game(1)_cut.mp4" at the repo root (not committed). It is 1920x1080
-# at 30 fps, 9256 frames, 308.53 s, from one fixed camera. The boundary leaves the last third
-# for evaluation. The 5 s guard band (200-205 s, frames 6000-6149) belongs to neither group,
-# so no pair of near-identical frames straddles the train/eval boundary.
-#
-# tracking/runs/inputs/basketball-first30s.mp4 is bit-identical to g001 frames 0-899 (checked
-# frame by frame), so the 30 s tracking clip and its tracks.json lie INSIDE g001-a.
+# Times are the file's own, in seconds, as tracking/decode.py gives them. start_s is inclusive
+# and end_s exclusive; null means the end of the video. Frame ranges are 0-based decoded frame
+# indices, inclusive. `use` starts with "training" or "evaluation", and a group is listed in
+# quarantine.yaml exactly if it is for evaluation.
 groups:
+  # Film 1: "Basketball Game(1).mp4" (not committed), 1920x1080 at 30 fps, 276,253 frames,
+  # 9208.4 s. A screen recording of two games in one gym. The camera pans: it crops a moving
+  # window out of a stitched panorama, so no court outline fits for long.
+  #
+  # Its first 308.53 s are also a file of their own, "Basketball Game(1)_cut.mp4" at the repo
+  # root (see same_footage). g001-a and g001-b are registered on that cut. g001-b leaves its last
+  # third for evaluation, and the 5 s before it (200-205 s, frames 6000-6149) belong to neither
+  # group, so no pair of near-identical frames straddles the train/eval boundary.
   g001-a:
     video: "Basketball Game(1)_cut.mp4"
     video_sha256: 9b742f2a5c6ee1e3cd4edd99e31667e47e854b746d31ec52bd9d38a2218da780
@@ -28,13 +29,34 @@ groups:
     end_s: null
     frames: [6150, 9255]
     use: evaluation (quarantined)
-#
-# Game g002: "videoplayback.mp4" at the repo root (not committed). It is 640x360 at 29.97 fps,
-# 107,939 frames, 3601.58 s: one full high-school game from an operated camera that pans, with
-# a scoreboard overlay (a streamed production, not a fixed camera). A different gym, teams and
-# camera from g001. Its rights are unconfirmed (a third-party stream): internal use only until
-# cleared. The boundary leaves the last third for evaluation, with a 30 s guard band
-# (2400-2430 s) that belongs to neither group.
+  # The rest of game 1, blue against black, from 5 s after g001-b to the end of regular time
+  # (last play about 59:10). It stops there because players of game 2 shoot at the far basket
+  # during the break before overtime (from 59:32 to 61:40). Overtime (61:42 to 66:02.3) and the
+  # handshake belong to no group. In its last third, people who look like game 2's players sit against
+  # the wall behind the left basket, off the court and unlabeled.
+  g001-c:
+    video: "Basketball Game(1).mp4"
+    video_sha256: 71c3d3483004cb3034130e7e8f32881ee0cf968073105bec6d8548471f1ac0b0
+    start_s: 313.6
+    end_s: 3560.0
+    frames: [9408, 106799]
+    use: training candidates
+  # Game 2, white against black and red, warm-up included. The first people who aren't in game 1
+  # step onto the court at 66:16; tip-off is at 77:56. The film breaks off during play: its last
+  # picture is frame 232514, and after it there is only a black replay screen.
+  g005:
+    video: "Basketball Game(1).mp4"
+    video_sha256: 71c3d3483004cb3034130e7e8f32881ee0cf968073105bec6d8548471f1ac0b0
+    start_s: 3970.0
+    end_s: 7750.5
+    frames: [119100, 232514]
+    use: evaluation (quarantined)
+
+  # Film 2: "videoplayback.mp4" at the repo root (not committed), 640x360 at 29.97 fps, 107,939
+  # frames, 3601.58 s: one full high-school game from an operated camera that pans, with a
+  # scoreboard overlay. A different gym, teams and camera from film 1. Its rights are unconfirmed
+  # (a third-party stream): internal use only until cleared. The last third is for evaluation,
+  # after a guard band of 30 s (2400-2430 s) that belongs to neither group.
   g002-a:
     video: "videoplayback.mp4"
     video_sha256: a26c71b1cbe56c2131c83681618b8671c71c4d89636e2758649fa87d608855da
@@ -49,3 +71,62 @@ groups:
     end_s: null
     frames: [72828, 107938]
     use: evaluation (quarantined)
+
+  # Films 3 and 4: two whole games from a community-TV station, below datasets/external (not
+  # committed), 1920x1080 at 60 fps, first frame at 0.007 s, operated cameras that pan. Other gyms
+  # and teams. Rights unconfirmed: internal evaluation only, never training.
+  g003:
+    video: "community-TV film 1"
+    video_sha256: bf7f3135774027aec3c2827cfa282c95ac4f958dd2bccd93e42f370d4b1f8b81
+    start_s: 0.0
+    end_s: null
+    frames: [0, 247503]
+    use: evaluation (quarantined), internal only
+  g004:
+    video: "community-TV film 2"
+    video_sha256: 563edefe248096355dd6e8d78458176be08f9fc03db0f3f670e2337d7a678f19
+    start_s: 0.0
+    end_s: null
+    frames: [0, 277326]
+    use: evaluation (quarantined), internal only
+
+  # Harvard vs. Duke, full ACC replay (Yh4ppoz3lmE). Local AV1 WebM, 1920x1080,
+  # 60000/1001 fps with millisecond timestamps, 249338 pictures. Rights unconfirmed.
+  # Leave 46:00-46:30 unused. The same broadcast may repeat plays across the split.
+  g006-a:
+    video: "Harvard vs. Duke Full Game Replay"
+    video_sha256: a2fa30ff69a143b00596a3cddf82e4b1a7e7125867156cb3f5854e110b97b899
+    start_s: 0.0
+    end_s: 2760.0
+    frames: [0, 165434]
+    use: training candidates, internal only
+  g006-b:
+    video: "Harvard vs. Duke Full Game Replay"
+    video_sha256: a2fa30ff69a143b00596a3cddf82e4b1a7e7125867156cb3f5854e110b97b899
+    start_s: 2790.0
+    end_s: null
+    frames: [167233, 249337]
+    use: evaluation (quarantined), internal only
+
+# Files that show the same footage: start_s..end_s of video_sha256 show what `of` shows from at_s
+# on. List every cut or copy here before using it. `python -m tracking.labeling clip` prints the
+# entry for a cut it makes.
+same_footage:
+  # "Basketball Game(1)_cut.mp4", the start of film 1
+  - video_sha256: 9b742f2a5c6ee1e3cd4edd99e31667e47e854b746d31ec52bd9d38a2218da780
+    start_s: 0.0
+    end_s: 308.534
+    of: 71c3d3483004cb3034130e7e8f32881ee0cf968073105bec6d8548471f1ac0b0
+    at_s: 0.0
+  # tracking/runs/inputs/basketball-first30s.mp4, the first 30 s of that cut
+  - video_sha256: b905694caa4615925673ad473685443360aec23670689287daf100e078faf386
+    start_s: 0.0
+    end_s: 30.1
+    of: 9b742f2a5c6ee1e3cd4edd99e31667e47e854b746d31ec52bd9d38a2218da780
+    at_s: 0.0
+  # The 60 s tracking clip out of game 2 (g005), cut with `labeling clip`
+  - video_sha256: 77fb50005999242b9dea520f9d7037ea95dc8d51a219f7ccef65bdf8e9291cf3
+    start_s: 0.0
+    end_s: 60.0
+    of: 71c3d3483004cb3034130e7e8f32881ee0cf968073105bec6d8548471f1ac0b0
+    at_s: 5560.0

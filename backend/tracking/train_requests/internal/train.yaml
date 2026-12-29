@@ -1,0 +1,25 @@
+# Internal player detector: players-v1 (trained on NBA broadcasts) + all training film. Shows what
+# the extra data is worth. NEVER SHIP IT: NBA frames, and g002 with unconfirmed rights.
+#   python -m tracking.training recipe tracking/train_requests/internal
+# Run it from backend/ with the CUDA environment. The same command goes on after an interruption.
+model: tracking/weights/players-v1.pt
+start_weights_sha256: 8ea31d1eb37d91090974a61fa651d58ab91591e31addb2d5acd028d4764ad5e2
+run_name: players-internal-v1
+output_dir: ~/nextup-data/runs  # checkpoints change every epoch; the repo folder is cloud-synced
+imgsz: 1280  # the size the product runs at; at 640 a far-side player would be 13 to 33 pixels tall
+# Memory and speed: see the shippable recipe, the settings are the same.
+# Calculated from its times: 50 to 70 s an epoch with 500 to 550 frames, 50 to 70 minutes in all.
+batch: 8
+freeze: 11  # the backbone keeps what it learned from many scenes; one gym would only narrow it
+optimizer: AdamW  # needs fewer steps than MuSGD, and there are only 4 to 6 steps per epoch
+lr0: 0.0005  # a third of the shippable recipe's: these weights know players and referees already
+epochs: 60  # about 400 steps on 400 frames, as many as the shippable recipe
+patience: 20  # val is small, so its score jumps; don't stop on a few bad epochs
+close_mosaic: 10
+augmentation:
+  mosaic: 1.0  # the strongest help against learning a few hundred pictures by heart
+  scale: 0.3  # not 0.5: half size would make far-side players smaller than any in our film
+  hsv_h: 0.1  # shifts jersey colors, so that "player" doesn't come to mean these teams' colors
+device: "0"
+workers: 0  # each worker process costs 1 to 3 GB of memory on Windows; reading isn't the bottleneck
+plots: false  # plots are pictures of the players

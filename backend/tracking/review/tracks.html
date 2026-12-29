@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Review tracks</title>
+    <link rel="stylesheet" href="/frames.css" />
+    <link rel="stylesheet" href="/tracks.css" />
+    <script src="/common.js" defer></script>
+    <script src="/tracks.js" defer></script>
+  </head>
+  <body>
+    <main id="stage">
+      <canvas id="picture"></canvas>
+      <p id="message" role="status" hidden></p>
+    </main>
+    <div id="timeline">
+      <canvas id="head" title="Stretches of 5 s, green when confirmed. Below, the moments to look at."></canvas>
+      <div id="scroll"><canvas id="rows"></canvas></div>
+      <canvas id="detail" title="The selected person around this frame. Click to go there."></canvas>
+    </div>
+    <aside>
+      <p id="problem" role="alert" hidden></p>
+      <section>
+        <div class="row">
+          <label>Frame <input id="number" type="number" /></label>
+          <span id="time"></span>
+          <span id="state"></span>
+        </div>
+        <div class="row dim"><span id="progress"></span><span id="saved"></span></div>
+        <p id="counts" class="dim"></p>
+      </section>
+      <section>
+        <div class="row">
+          <b id="person"></b>
+          <input id="name" type="text" maxlength="30" placeholder="name, like white 23" hidden />
+        </div>
+        <canvas id="closeup"></canvas>
+        <p id="about" class="dim"></p>
+      </section>
+      <section>
+        <div class="row"><b>Moments to look at</b><span id="left" class="dim"></span></div>
+        <ol id="moments"></ol>
+      </section>
+      <section class="keys">
+        <dl>
+          <dt><kbd>N</kbd></dt><dd>this moment is fine, next; <kbd>Shift</kbd> back</dd>
+          <dt><kbd>M</kbd></dt><dd>play this moment</dd>
+          <dt><kbd>Space</kbd></dt><dd>play, stop; <kbd>,</kbd> <kbd>.</kbd> slower, faster</dd>
+          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>one frame; <kbd>Shift</kbd> 10</dd>
+          <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>where the person starts, ends</dd>
+          <dt>Click, <kbd>Tab</kbd></dt><dd>select a person</dd>
+          <dt><kbd>J</kbd></dt><dd>join: click them, or <kbd>J</kbd> again</dd>
+          <dt><kbd>C</kbd></dt><dd>change places from here: click</dd>
+          <dt><kbd>S</kbd></dt><dd>split: somebody else from here</dd>
+          <dt>Drag</dt><dd>draw the selected person's box</dd>
+          <dt>Drag edge</dt><dd>resize; <b>middle dot</b>: move</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>how far a box pulls the others</dd>
+          <dt><kbd>F</kbd> … <kbd>F</kbd></dt><dd>fill in between good boxes</dd>
+          <dt><kbd>G</kbd></dt><dd>fill in this whole moment</dd>
+          <dt><kbd>V</kbd> … <kbd>V</kbd></dt><dd>not visible from here to there</dd>
+          <dt><kbd>Shift</kbd> drag</dt><dd>new person</dd>
+          <dt><kbd>P</kbd> <kbd>R</kbd> <kbd>T</kbd></dt><dd>player, referee, name</dd>
+          <dt><kbd>X</kbd> <kbd>Del</kbd></dt><dd>delete the person everywhere</dd>
+          <dt><kbd>Ctrl</kbd> <kbd>Z</kbd> <kbd>Y</kbd></dt><dd>undo, redo</dd>
+          <dt><kbd>Enter</kbd></dt><dd>confirm these 5 s; <kbd>Shift</kbd> reopen</dd>
+          <dt><kbd>H</kbd></dt><dd>hold: hide boxes</dd>
+          <dt>Wheel</dt><dd>zoom; right drag: pan</dd>
+          <dt><kbd>Z</kbd> <kbd>0</kbd></dt><dd>zoom and follow, whole picture</dd>
+        </dl>
+      </section>
+    </aside>
+  </body>
+</html>

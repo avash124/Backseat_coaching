@@ -5,14 +5,30 @@ import zipfile
 from pathlib import Path
 from types import MappingProxyType
 
+import numpy as np
 import pytest
 import yaml
 from PIL import Image
 
-from tracking.datasets import merge, own_footage, prepare_ebard, roboflow, splits, taxonomy
+from tracking import registry
+from tracking.datasets import (
+    ball,
+    common,
+    merge,
+    own_footage,
+    prepare_ebard,
+    roboflow,
+    splits,
+    taxonomy,
+)
 from tracking.datasets.common import (
+    PUBLIC_WEIGHTS,
+    UNKNOWN_GROUPS,
+    checkpoint_groups,
+    checkpoint_history,
     data_yaml_text,
     dataset_sha256,
+    file_sha256,
     frame_stem,
     parse_frame_stem,
     read_manifest,
@@ -20,6 +36,8 @@ from tracking.datasets.common import (
     verify_dataset,
 )
 from tracking.datasets.sources import SourceEntry, load_sources
+from tracking.footage import FootageError, load_footage
+from tracking.labeling import write_corrected_labels
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLAYERS_V1 = REPO_ROOT / "datasets" / "ebard" / "players_v1"
@@ -45,12 +63,41 @@ def no_quarantine(tmp_path):
     return path
 
 
-def own_dataset(root: Path, name="own_v1", groups=("g-a", "g-b", "g-c", "g-d"), **kwargs):
+VIDEO = "5" * 64
+
+
+def write_batch(folder: Path) -> Path:
+    """The batch.json of a labeling batch, for the frames in `folder`. One film shows all groups:
+    group number i covers the seconds from 1000 * i on, and time counts at 30 frames a second."""
+    frames = [{"image": path.name, "frame_index": parse_frame_stem(path.stem)[1],
+               "timestamp_s": parse_frame_stem(path.stem)[1] / 30}
+              for path in folder.glob("*_???????.jpg")]
+    (folder / "batch.json").write_text(json.dumps(
+        {"video": {"sha256": VIDEO}, "frames": frames}), encoding="utf-8")
+    return folder
+
+
+def write_groups(root: Path, groups, held_out=()) -> dict:
+    """Registry files as keyword arguments for the builders."""
+    registry = {"groups_path": root / "own-groups.yaml", "quarantine_path": root / "own-held.yaml"}
+    registry["groups_path"].write_text(yaml.safe_dump({"groups": {
+        group: {"video_sha256": VIDEO, "start_s": 1000 * i, "end_s": 1000 * (i + 1),
+                "use": "evaluation" if group in held_out else "training"}
+        for i, group in enumerate(groups)}}), encoding="utf-8")
+    registry["quarantine_path"].write_text(yaml.safe_dump({"groups": list(held_out)}),
+                                           encoding="utf-8")
+    return registry
+
+
+def own_dataset(root: Path, name="own_v1", groups=("g-a", "g-b", "g-c", "g-d"), held_out=(),
+                **kwargs):
     frames = root / f"{name}-frames"
     for index, group in enumerate(groups):
         for frame in (0, 90):
-            write_frame(frames, frame_stem(group, frame),
+            write_frame(frames, frame_stem(group, index * 30000 + frame),
                         "0 0.5 0.5 0.2 0.4\n1 0.2 0.2 0.1 0.3\n", seed=index * 7 + frame)
+    write_batch(frames)
+    kwargs = {**write_groups(root, groups, held_out), **kwargs}
     kwargs.setdefault("val_fraction", 0.25)
     kwargs.setdefault("test_fraction", 0.25)
     return own_footage.build([frames], root / name, **kwargs)
@@ -166,8 +213,8 @@ def test_check_splits_rejects_leaks_and_quarantine():
 def test_quarantine_file_loading(tmp_path):
     assert splits.QUARANTINE_PATH == (
         Path(splits.__file__).resolve().parents[1] / "evalsets" / "quarantine.yaml")
-    with pytest.warns(UserWarning, match="not found"):
-        assert splits.load_quarantine(tmp_path / "missing.yaml") == frozenset()
+    with pytest.raises(FileNotFoundError, match="not protected"):
+        splits.load_quarantine(tmp_path / "missing.yaml")
     path = tmp_path / "q.yaml"
     path.write_text("groups:\n  - eval-a\n  - id: eval-b\n", encoding="utf-8")
     assert splits.load_quarantine(path) == {"eval-a", "eval-b"}
@@ -175,14 +222,17 @@ def test_quarantine_file_loading(tmp_path):
     path.write_text("groups: [Not_Valid]\n", encoding="utf-8")
     with pytest.raises(ValueError):
         splits.load_quarantine(path)
-    path.write_text("", encoding="utf-8")
+    path.write_text("", encoding="utf-8")  # a damaged file must not unprotect everything
+    with pytest.raises(TypeError):
+        splits.load_quarantine(path)
+    path.write_text("groups: []\n", encoding="utf-8")
     assert splits.load_quarantine(path) == frozenset()
 
 
 # --- own-footage builder ------------------------------------------------------------
 
 
-def test_builder_parses_cvat_export_and_remaps_by_name(tmp_path, no_quarantine):
+def test_builder_parses_cvat_export_and_remaps_by_name(tmp_path):
     export = tmp_path / "cvat"
     frames = tmp_path / "frames"
     (export / "obj_train_data").mkdir(parents=True)
@@ -192,11 +242,15 @@ def test_builder_parses_cvat_export_and_remaps_by_name(tmp_path, no_quarantine):
     groups = ["game-a", "game-b", "game-c"]
     for i, group in enumerate(groups):
         # CVAT ids: 0 = referee, 1 = player. Images come from the frames folder.
-        write_frame(export / "obj_train_data", frame_stem(group, 30),
+        write_frame(export / "obj_train_data", frame_stem(group, i * 30000 + 30),
                     "1 0.5 0.5 0.2 0.4\n0 0.3 0.3 0.1 0.2\n", seed=i, image_dir=frames)
     write_image(frames / f"{frame_stem('unlabeled-pool', 1)}.jpg")  # pool extras are fine
-    manifest = own_footage.build([export], tmp_path / "own_v1", image_dirs=[frames],
-                                 quarantine_path=no_quarantine)
+    registry = write_groups(tmp_path, groups)
+    with pytest.raises(ValueError, match="no batch.json lists"):
+        own_footage.build([export], tmp_path / "own_v1", image_dirs=[frames], **registry)
+    write_batch(frames)
+    manifest = own_footage.build([export], tmp_path / "own_v1", image_dirs=[frames], **registry)
+    assert manifest["label_quality"]["overall"] == "unknown"  # an export proves no correction
     out = tmp_path / "own_v1"
     assert manifest["names"] == ["player", "referee"]
     assert manifest["sources"][0]["kind"] == "cvat-yolo-1.1"
@@ -216,10 +270,12 @@ def test_builder_parses_cvat_export_and_remaps_by_name(tmp_path, no_quarantine):
     ("unmapped-class", "no remap entry"),
     ("missing-class", "does not label"),
 ])
-def test_builder_rejects_bad_inputs(tmp_path, no_quarantine, problem, match):
+def test_builder_rejects_bad_inputs(tmp_path, problem, match):
     export = tmp_path / "export"
-    for i, group in enumerate(["game-a", "game-b", "game-c"]):
-        write_frame(export, frame_stem(group, 0), "0 0.5 0.5 0.2 0.2\n", seed=i)
+    groups = ["game-a", "game-b", "game-c"]
+    for i, group in enumerate(groups):
+        write_frame(export, frame_stem(group, i * 30000), "0 0.5 0.5 0.2 0.2\n", seed=i)
+    write_batch(export)
     classes = taxonomy.DEFAULT_CLASSES
     if problem == "bad-name":
         write_frame(export, "frame_000001", "")
@@ -234,21 +290,210 @@ def test_builder_rejects_bad_inputs(tmp_path, no_quarantine, problem, match):
         classes = ("player", "referee", "basketball")
     with pytest.raises(ValueError, match=match):
         own_footage.build([export], tmp_path / "out", classes=classes,
-                          quarantine_path=no_quarantine)
+                          **write_groups(tmp_path, groups))
     assert not (tmp_path / "out").exists()
 
 
 def test_builder_enforces_quarantine(tmp_path):
-    quarantine = tmp_path / "quarantine.yaml"
-    quarantine.write_text("groups: [g-b]\n", encoding="utf-8")
     with pytest.raises(splits.QuarantineError, match="g-b"):
-        own_dataset(tmp_path, quarantine_path=quarantine)
+        own_dataset(tmp_path, held_out=["g-b"])
     assert not (tmp_path / "own_v1").exists()
 
 
-def test_manifest_hash_is_stable_and_content_sensitive(tmp_path, no_quarantine):
-    first = own_dataset(tmp_path / "a", quarantine_path=no_quarantine)
-    second = own_dataset(tmp_path / "b", quarantine_path=no_quarantine)
+def test_builder_checks_the_film_not_the_name(tmp_path):
+    frames = tmp_path / "frames"
+    for i, group in enumerate(["g-a", "g-b", "g-c"]):
+        write_frame(frames, frame_stem(group, i * 30000), "", seed=i)
+    write_frame(frames, frame_stem("g-a", 3 * 30000), "", seed=9)  # shows g-d, held out
+    registry = write_groups(tmp_path, ["g-a", "g-b", "g-c", "g-d"], held_out=["g-d"])
+    with pytest.raises(FootageError, match="g-d .held out."):
+        own_footage.build([write_batch(frames)], tmp_path / "out", **registry)
+
+
+def test_builder_trusts_only_a_valid_correction_and_its_classes(tmp_path):
+    groups = ["g-a", "g-b", "g-c"]
+    inputs, image_dirs = [], []
+    for i, group in enumerate(groups):
+        stem = frame_stem(group, i * 30000)
+        batch = tmp_path / group
+        write_image(batch / "images" / f"{stem}.jpg", seed=i)
+        write_batch(batch / "images")
+        write_corrected_labels(batch / "corrected", {stem: [[1, 0.5, 0.5, 0.1, 0.2]]},
+                               kind="review", names=["referee", "player"], group_id=group,
+                               source={})
+        inputs.append(batch / "corrected")
+        image_dirs.append(batch / "images")
+    options = {"image_dirs": image_dirs, **write_groups(tmp_path, groups)}
+    manifest = own_footage.build(inputs, tmp_path / "good", **options)
+    assert manifest["label_quality"]["overall"] == "corrected"
+    assert manifest["boxes"]["train"] == {"referee": 1}  # canonical ids, not the names' order
+    with pytest.raises(ValueError, match="does not label .'basketball'."):
+        own_footage.build(inputs, tmp_path / "ball", **options,
+                          classes=("player", "referee", "basketball"))
+    next((inputs[0] / "labels").glob("*.txt")).write_text("", encoding="utf-8")
+    assert own_footage.detect_label_quality(inputs[0]) == "unknown"
+
+
+def test_ball_builder_checks_the_film_of_own_frames(tmp_path):
+    pytest.importorskip("cv2")
+    batch = tmp_path / "batch"
+    for number in (0, 30000):  # the second shows g-b, under the name of g-a
+        stem = frame_stem("g-a", number)
+        write_image(batch / "images" / f"{stem}.jpg", seed=number)
+        (batch / "labels").mkdir(exist_ok=True)
+        (batch / "labels" / f"{stem}.txt").write_text("2 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+    write_batch(batch / "images").joinpath("batch.json").rename(batch / "batch.json")
+    (batch / "data.yaml").write_text(data_yaml_text(
+        "batch", ["player", "referee", "basketball"]), encoding="utf-8")
+    registry = write_groups(tmp_path, ["g-a", "g-b"], held_out=["g-b"])
+    options = {"ebard": None, "own": [batch], "classes": ("basketball",),
+               "allow_uncorrected": True, "overwrite": True,
+               "footage": load_footage(*registry.values())}
+    with pytest.raises(FootageError, match="g-b .held out."):
+        ball.build(tmp_path / "ball", **options)
+    (batch / "images" / f"{frame_stem('g-a', 30000)}.jpg").unlink()
+    built = ball.build(tmp_path / "ball", **options)
+    assert built["sources"]["own:batch"]["frames"] == {"g-a": 1}
+    assert built["groups"] == {"train": ["g-a"]}  # what an evaluation asks about its weights
+
+
+@pytest.fixture
+def ball_batch(tmp_path):
+    """A pre-labeled batch without ball labels, and the options to build from it."""
+    batch = tmp_path / "g-a"
+    stem = frame_stem("g-a", 0)
+    write_image(batch / "images" / f"{stem}.jpg")
+    (batch / "labels").mkdir()
+    (batch / "labels" / f"{stem}.txt").write_text("0 0.2 0.2 0.1 0.1\n", encoding="utf-8")
+    write_batch(batch / "images").joinpath("batch.json").rename(batch / "batch.json")
+    (batch / "data.yaml").write_text(data_yaml_text("g-a", ["player", "referee"]),
+                                     encoding="utf-8")
+    footage = load_footage(*write_groups(tmp_path, ["g-a"]).values())
+    return batch, stem, {"ebard": None, "classes": ("basketball",), "overwrite": True,
+                         "footage": footage}
+
+
+def mark_ball(batch, stem, names=("basketball", "player", "referee"), class_id=2):
+    write_corrected_labels(batch / "corrected", {stem: np.array([[class_id, .5, .5, .2, .2]])},
+                           kind="review", names=names, group_id="g-a", source={})
+
+
+@pytest.mark.parametrize("folder", [".", "corrected"])
+def test_ball_builder_takes_a_corrected_batch(tmp_path, ball_batch, folder):
+    batch, stem, options = ball_batch
+    mark_ball(batch, stem)  # its names are in another order than the class ids
+    built = ball.build(tmp_path / "ball", own=[batch / folder], **options)
+    assert built["label_quality"]["overall"] == "corrected"
+    assert built["sources"]["own:g-a"]["frames"] == {"g-a": 1}
+    assert built["boxes"]["train"]["basketball"] >= 1
+
+
+def test_a_refused_ball_build_leaves_the_output_as_it_was(tmp_path, ball_batch):
+    batch, stem, options = ball_batch
+    output = tmp_path / "ball"
+    with pytest.raises(ValueError, match="not corrected"):
+        ball.build(output, own=[batch], **options)
+    assert not output.exists()
+    mark_ball(batch, stem)
+    ball.build(output, own=[batch], **options)
+    before = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+    (batch / "corrected" / "labels" / f"{stem}.txt").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="not corrected"):
+        ball.build(output, own=[batch], **options)
+    assert before and before == {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+
+def test_ball_builder_refuses_a_correction_that_does_not_fit(tmp_path, ball_batch):
+    batch, stem, options = ball_batch
+
+    def refused(match, own=(batch,)):
+        with pytest.raises(ValueError, match=match):
+            ball.build(tmp_path / "ball", own=list(own), **options)
+
+    mark_ball(batch, stem)
+    refused("twice", own=(batch, batch / "corrected"))
+    (batch / "corrected" / "labels" / f"{stem}.txt").write_text("", encoding="utf-8")
+    refused("not corrected")
+    mark_ball(batch, stem, names=("player", "referee"), class_id=0)
+    refused("nobody labeled .'basketball'.")
+    mark_ball(batch, stem)
+    options["classes"] = ("basketball", "hoop")  # else the hoops in view would teach "no hoop"
+    refused("nobody labeled .'hoop'.")
+    options["classes"] = ("basketball",)
+    write_image(batch / "images" / f"{frame_stem('g-a', 30)}.jpg")
+    refused("without labels")  # which isn't a picture without a ball
+
+
+# --- what a checkpoint learned from ---------------------------------------------------
+
+
+@pytest.fixture
+def register(tmp_path, monkeypatch):
+    """Registers one checkpoint; the real registry stays out of it."""
+    path = tmp_path / "weights_registry.json"
+    monkeypatch.setattr(registry, "REGISTRY_PATH", path)
+    monkeypatch.setattr(registry, "BACKEND_ROOT", tmp_path)
+
+    def register(weights, **fields):
+        registry.save_registry(registry.Registry(models=(registry.WeightsRecord(
+            name="known", sha256=file_sha256(weights), path="gone.pt", imgsz=1280,
+            classes=("player",), **fields),)), path)
+
+    return register
+
+
+def test_a_renamed_checkpoint_is_found_by_its_hash(tmp_path, register):
+    renamed = tmp_path / "players-v2.pt"
+    renamed.write_bytes(b"trained on g001-b")
+    assert checkpoint_history(renamed) == ({UNKNOWN_GROUPS}, "unknown")
+    register(renamed, training_groups=("g001-b",), label_quality="corrected")
+    assert checkpoint_history(renamed) == ({"g001-b"}, "corrected")
+    assert checkpoint_groups(renamed) == {"g001-b"}
+    # A record from before training_groups points at its dataset instead.
+    (tmp_path / "m.json").write_text(json.dumps({
+        "kind": "own-games", "groups": {"train": ["g001-a"], "val": []},
+        "label_quality": {"overall": "prelabel"}}), encoding="utf-8")
+    register(renamed, dataset_manifest="m.json")
+    assert checkpoint_history(renamed) == ({"g001-a"}, "prelabel")
+    register(renamed, dataset_manifest="gone.json")
+    assert checkpoint_history(renamed) == ({UNKNOWN_GROUPS}, "unknown")
+    assert checkpoint_history(tmp_path / "missing.pt") == ({UNKNOWN_GROUPS}, "unknown")
+
+
+def test_a_run_passes_on_the_worse_label_quality(tmp_path):
+    best = tmp_path / "best.pt"
+    best.write_bytes(b"fine-tuned")
+
+    def history(start):
+        (tmp_path / "resolved_config.json").write_text(json.dumps({"dataset": {
+            "training_groups": ["g001-a"], "label_quality": "corrected"},
+            "start_weights": start}), encoding="utf-8")
+        return checkpoint_history(best)
+
+    assert history({"model": "x.pt", "label_quality": "pseudo-label"})[1] == "pseudo-label"
+    assert history({"model": "x.pt", "sha256": "0" * 64}) == ({"g001-a"}, "unknown")
+    assert history({"model": "yolo26s.yaml"}) == ({"g001-a"}, "corrected")  # nothing inherited
+    for sha256 in PUBLIC_WEIGHTS:  # runs from before the quality was recorded
+        assert history({"model": "x.pt", "sha256": sha256})[1] == "public"
+
+
+def test_shipped_start_weights_are_public_and_never_saw_our_film(tmp_path, monkeypatch):
+    recipes = Path(own_footage.__file__).parents[1] / "train_requests"
+    starts = {yaml.safe_load(path.read_text(encoding="utf-8"))["start_weights_sha256"]
+              for path in recipes.glob("*/train.yaml")}
+    assert starts == set(PUBLIC_WEIGHTS)
+    assert registry.load_registry().get("players-v1").sha256 in starts
+    monkeypatch.setattr(registry, "BACKEND_ROOT", tmp_path)  # its dataset isn't in git
+    copy = tmp_path / "copy.pt"
+    copy.write_bytes(b"")
+    for sha256 in starts:
+        monkeypatch.setattr(common, "file_sha256", lambda path, known=sha256: known)
+        assert checkpoint_history(copy) == (set(), "public")
+
+
+def test_manifest_hash_is_stable_and_content_sensitive(tmp_path):
+    first = own_dataset(tmp_path / "a")
+    second = own_dataset(tmp_path / "b")
     assert first["dataset_sha256"] == second["dataset_sha256"]
     directory = tmp_path / "a" / "own_v1"
     (directory / "train" / "labels.cache").write_bytes(b"ultralytics cache")
@@ -327,7 +572,7 @@ def test_prepare_ebard_full_classes_and_provenance(tmp_path, no_quarantine, caps
 def test_merge_oversamples_own_footage_and_records_it(tmp_path, no_quarantine):
     public = prepare_ebard.prepare(fake_ebard(tmp_path / "yolo"), tmp_path / "public_v1",
                                    quarantine_path=no_quarantine)
-    own = own_dataset(tmp_path, quarantine_path=no_quarantine)
+    own = own_dataset(tmp_path)
     manifest = merge.merge(
         [merge.MergeSource(tmp_path / "public_v1", "public"),
          merge.MergeSource(tmp_path / "own_v1", "own")],
@@ -353,7 +598,7 @@ def test_ultralytics_reads_oversampled_train_list(tmp_path, no_quarantine):
     from ultralytics.data.dataset import YOLODataset
     from ultralytics.data.utils import check_det_dataset
 
-    own_dataset(tmp_path, quarantine_path=no_quarantine)
+    own_dataset(tmp_path)
     manifest = merge.merge([merge.MergeSource(tmp_path / "own_v1", "own")],
                            tmp_path / "merged_v1", oversample_own=2,
                            quarantine_path=no_quarantine)
@@ -368,7 +613,7 @@ def test_ultralytics_reads_oversampled_train_list(tmp_path, no_quarantine):
 def test_merge_rejects_unsafe_sources(tmp_path, no_quarantine):
     prepare_ebard.prepare(fake_ebard(tmp_path / "yolo"), tmp_path / "public_v1",
                           quarantine_path=no_quarantine)
-    own_dataset(tmp_path, quarantine_path=no_quarantine)
+    own_dataset(tmp_path)
     sources = [merge.MergeSource(tmp_path / "public_v1", "public"),
                merge.MergeSource(tmp_path / "own_v1", "own")]
     with pytest.raises(ValueError, match="does not label"):

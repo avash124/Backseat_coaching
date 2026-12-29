@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Review frames</title>
+    <link rel="stylesheet" href="/frames.css" />
+    <script src="/common.js" defer></script>
+    <script src="/frames.js" defer></script>
+  </head>
+  <body>
+    <main id="stage">
+      <canvas id="picture"></canvas>
+      <p id="message" role="status" hidden></p>
+    </main>
+    <canvas id="strip" title="All frames in order. Click to open one."></canvas>
+    <aside>
+      <p id="problem" role="alert" hidden></p>
+      <section>
+        <div class="row">
+          <label>Frame <input id="number" type="number" min="1" /></label>
+          <span>of <b id="total"></b></span>
+          <span id="state"></span>
+        </div>
+        <div class="row dim"><span id="progress"></span><span id="saved"></span></div>
+        <ul id="hints"></ul>
+      </section>
+      <section id="classes"></section>
+      <section id="motion" hidden>
+        <div class="row">
+          <button id="replay" type="button">Replay <kbd>M</kbd></button>
+          <button id="focusBall" type="button">Find ball <kbd>F</kbd></button>
+        </div>
+        <p id="motionStatus" class="dim" role="status"></p>
+      </section>
+      <section>
+        <canvas id="closeup"></canvas>
+        <p id="box" class="dim"></p>
+      </section>
+      <section class="keys">
+        <dl>
+          <dt><kbd>Space</kbd></dt><dd>confirm, next open frame</dd>
+          <dt><kbd>Q</kbd> <kbd>E</kbd></dt><dd>previous, next frame</dd>
+          <dt>Drag</dt><dd>new box</dd>
+          <dt>Drag edge</dt><dd>resize; <b>middle dot</b>: move</dd>
+          <dt><kbd>Shift</kbd> drag</dt><dd>new box, also over an edge</dd>
+          <dt><kbd>Tab</kbd></dt><dd>next box, unsure ones first</dd>
+          <dt><kbd>X</kbd> <kbd>Del</kbd></dt><dd>delete box</dd>
+          <dt><kbd>←</kbd> <kbd>↑</kbd> …</dt><dd>1 px; <kbd>Shift</kbd> 10, <kbd>Ctrl</kbd> size</dd>
+          <dt><kbd>Ctrl</kbd> <kbd>Z</kbd> <kbd>Y</kbd></dt><dd>undo, redo</dd>
+          <dt><kbd>H</kbd></dt><dd>hold: hide boxes</dd>
+          <dt>Wheel</dt><dd>zoom; right drag: pan</dd>
+          <dt><kbd>Z</kbd> <kbd>0</kbd></dt><dd>zoom here, whole picture</dd>
+          <dt><kbd>Shift</kbd> <kbd>Enter</kbd></dt><dd>reopen a confirmed frame</dd>
+        </dl>
+      </section>
+    </aside>
+  </body>
+</html>

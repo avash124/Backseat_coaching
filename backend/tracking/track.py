@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from tracking.config import REID_WEIGHTS_DIR, TrackerConfig
+from tracking.motion import apply_homography
 
 TRACKER_KINDS = ("ocsort", "deepocsort", "botsort", "strongsort", "hybridsort", "boosttrack")
 # Trackers whose appearance branch can be switched off keep it on only when
@@ -230,24 +231,36 @@ class PlayerTracker:
         self.id_offset = self.next_id
         self._start_sequence()
 
-    def update(self, detections: np.ndarray, frame: np.ndarray) -> list[TrackedDetection]:
+    def update(
+        self, detections: np.ndarray, frame: np.ndarray, view: np.ndarray | None = None
+    ) -> list[TrackedDetection]:
+        """Associate one frame's (N, 6) detections, given and returned in its own pixels.
+
+        ``view`` is the shift and zoom from the first frame since ``reset`` to this one
+        (``CameraMotion.cumulative_shift_zoom``). With it the tracker works in that first
+        view, where the floor stands still while the camera pans.
+        """
         detections = np.asarray(detections, dtype=np.float32)
         if detections.ndim != 2 or detections.shape[1] != 6:
             raise ValueError("Detections must have shape (N, 6), including empty (0, 6)")
         self.frame_index += 1
         self.tentative = []
         # Empty frames must still age unmatched tracks.
-        rows = self.tracker.update(detections, frame)
+        associated = detections
+        if view is not None:
+            associated = detections.copy()
+            corners = detections[:, :4].reshape(-1, 2)
+            associated[:, :4] = apply_homography(np.linalg.inv(view), corners).reshape(-1, 4)
+        rows = self.tracker.update(associated, frame)
         height, width = frame.shape[:2]
         tracks = []
         for row in rows:
             detection_index = int(row[7])
-            # Report the detector's box and score; trackers may output filtered states.
-            source = (
-                detections[detection_index]
-                if 0 <= detection_index < len(detections)
-                else np.asarray(row[[0, 1, 2, 3, 5, 6]], np.float32)
-            )
+            if not 0 <= detection_index < len(detections):
+                raise ValueError(f"{self.config.kind} returned a track without its detection")
+            # Report the detector's box and score, never the tracker's own: those may be
+            # filtered states, and with a view they aren't in this frame's pixels.
+            source = detections[detection_index]
             box = source[:4].copy()
             box[[0, 2]] = np.clip(box[[0, 2]], 0, width)
             box[[1, 3]] = np.clip(box[[1, 3]], 0, height)
