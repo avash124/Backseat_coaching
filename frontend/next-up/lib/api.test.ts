@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   api,
+  courtErrorMessage,
   errorMessage,
   reprocessErrorMessage,
   uploadErrorMessage,
@@ -113,6 +114,61 @@ describe("games", () => {
     expect(url).toBe("http://localhost:8000/videos/v/reprocess");
     expect(init?.method).toBe("POST");
     expect(init?.body).toBeUndefined();
+  });
+});
+
+describe("court requests", () => {
+  const base = "http://localhost:8000";
+
+  it("sends the clicks to be checked", async () => {
+    const fetchMock = respond(202, { id: "c", status: "checking" });
+    const body = {
+      level: "hs" as const,
+      length_ft: null,
+      image_size: [1920, 1080] as [number, number],
+      keyframes: [{ timestamp_s: 10, landmarks: { center: [5, 6] as [number, number] } }],
+      saved_court_id: null,
+    };
+
+    await api.checkCourt("v", body);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`${base}/videos/v/court/calibrations`);
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(init?.body as string)).toEqual(body);
+  });
+
+  it("maps the game with a checked court, and names it only if asked to", async () => {
+    const fetchMock = respond(200, { job_id: "j" });
+
+    await expect(api.applyCalibration("v", "c", "Home gym")).resolves.toEqual({ job_id: "j" });
+    await api.applyCalibration("v", "c", null);
+
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init?.body as string));
+    expect(fetchMock.mock.calls[0][0]).toBe(`${base}/videos/v/court/calibrations/c/apply`);
+    expect(bodies).toEqual([{ save_as: "Home gym" }, { save_as: null }]);
+  });
+
+  it("deletes a saved court", async () => {
+    const fetchMock = respond(204);
+    await expect(api.deleteSavedCourt("s")).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls[0][0]).toBe(`${base}/courts/s`);
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("DELETE");
+  });
+});
+
+describe("courtErrorMessage", () => {
+  it.each([
+    [409, "isn't possible right now"],
+    [422, "Check the length"],
+    [404, "couldn't find that game"],
+    [500, "on our end"],
+  ])("explains a %i in plain language", (status, text) => {
+    expect(courtErrorMessage(new ApiError(status, "detail"))).toContain(text);
+  });
+
+  it("explains a network failure", () => {
+    expect(courtErrorMessage(new TypeError("Failed to fetch"))).toContain("internet connection");
   });
 });
 

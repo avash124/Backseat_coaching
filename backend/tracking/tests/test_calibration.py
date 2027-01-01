@@ -15,6 +15,7 @@ from tracking.calibration import (
     LinePoints,
     MatchStats,
     PanoramaCamera,
+    PinholeCamera,
     PlanarCamera,
     ViewObservations,
     alignment,
@@ -150,6 +151,38 @@ def test_planar_fit_recovers_distortion_from_landmarks_and_lines():
     assert max_court_error(cam, truth, TEST_POINTS) < 0.5
     flat = fit_views(spec, [obs], [start], G_PARAMS).cameras[0]
     assert max_court_error(flat, truth, TEST_POINTS) > max_court_error(cam, truth, TEST_POINTS)
+
+
+def pinhole_camera(spec, target=(10.0, 0.0, 0.0)):
+    position = (3.0, -spec.half_width - 40.0, 25.0)
+    return PinholeCamera(position, look_at_rvec(position, target), 700.0, (W, H), k1=-0.1)
+
+
+def test_pinhole_is_a_planar_camera_with_positive_depth():
+    camera = pinhole_camera(SPECS["hs"])
+    planar = camera.planar()
+    expected = camera.court_to_image(TEST_POINTS)
+    assert np.isfinite(expected).all()
+    np.testing.assert_allclose(planar.court_to_image(TEST_POINTS), expected, atol=1e-6)
+    np.testing.assert_allclose(camera.image_to_court(expected), TEST_POINTS, atol=1e-3)
+
+
+def test_length_is_fitted_with_the_camera_where_both_midcourt_and_an_end_show():
+    truth = court_spec("hs", 85.75)
+    camera = pinhole_camera(truth)
+    seen = visible_landmarks(camera, truth, noise=0.5, seed=2)
+    free = ("x", "y", "z", "r0", "r1", "r2", "f", "k1")
+    ends = {n: p for n, p in seen.items() if n.startswith("right")}
+    assert len(ends) >= 6 and len(ends) < len(seen)
+
+    def fit(landmarks):
+        obs = ViewObservations(landmarks=landmarks)
+        start = pinhole_camera(truth, target=(12.0, 2.0, 0.0))
+        return fit_views(SPECS["hs"], [obs], [start], free, fit_length=True)
+
+    both = fit(seen)
+    assert both.length_ft == pytest.approx(85.75, abs=0.5) and both.length_sigma_ft < 1.0
+    assert fit(ends).length_sigma_ft > 10.0  # one end alone fits a court of any length
 
 
 def test_unnamed_straight_lines_constrain_distortion():

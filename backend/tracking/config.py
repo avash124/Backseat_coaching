@@ -237,7 +237,8 @@ class PossessionConfig(BaseModel):
 # measured against keyframes so chained steps do not drift.
 # v2: overlay detection blurs before measuring the pan, so a sharp logo cannot hide it.
 # v3: overlays are looked for in upright frames, spread over the film whatever time it starts at.
-MOTION_VERSION = "klt-keyframe-homography-v3"
+# v4: a turn and a zoom are fitted to the tracked points where a free homography isn't needed.
+MOTION_VERSION = "klt-keyframe-turn-zoom-v4"
 
 
 class MotionConfig(BaseModel):
@@ -281,3 +282,84 @@ class MotionConfig(BaseModel):
     # A camera whose view wanders more than this fraction of the image diagonal within
     # a shot is reported as moving (camera_moving in the motion summary).
     moving_wander: float = Field(default=0.02, ge=0)
+
+
+# --- Court mapping (M4) --------------------------------------------------------------
+# v1: camera model, line style and court length chosen by fit; see court_solve.py.
+# v2: small pictures take the usual length unless they clearly show another.
+COURT_SOLVER_VERSION = "court-solver-v2"
+# v1: camera of every frame from one checked calibration; see registration.py.
+REGISTRATION_VERSION = "registration-v1"
+# v1: foot points to court feet at 10 Hz, smoothed; see trajectories.py.
+# v2: the foot point is the middle between the shoes, not the bottom middle of the box.
+# v3: a player's usual height is the median of their boxes, not the 70th percentile.
+TRAJECTORY_VERSION = "trajectories-v3"
+# How far outside the lines somebody still counts as on the court (inbounders, foot error).
+COURT_FILTER_MARGIN_FT = 3.0
+
+
+class RegistrationConfig(BaseModel):
+    """registration.py. Set by eye on three films; none is calibrated on hand-read points yet."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    # A snap is good if this share of the lines in view lies on painted ones. Right cameras
+    # reached 0.55 to 0.9 on our films and wrong ones up to 0.48. Also at least this share
+    # of what is usual in the film, and with this many feet of line in view.
+    min_alignment: float = Field(default=0.5, ge=0, le=1)
+    usual_share: float = Field(default=0.7, ge=0, le=1)
+    min_visible_ft: int = Field(default=50, ge=1)
+    # How often the lines are looked at while the camera is known, and while it is lost.
+    snap_every_s: float = Field(default=0.4, gt=0)
+    look_up_every_s: float = Field(default=1.0, gt=0)
+    # Longest time that measured camera motion alone may stand in for the lines.
+    max_carry_s: float = Field(default=3.0, gt=0)
+    # Two snaps that differ by more than this after motion between them can't both be right.
+    max_disagreement_ft: float = Field(default=3.0, gt=0)
+    # Pictures from all over the film that are searched for the court before the pass over it.
+    survey_frames: int = Field(default=48, ge=0)
+    survey_step_s: float = Field(default=4.0, gt=0)
+    library_views: int = Field(default=32, ge=1)
+    # Camera position and lens are fitted again if the survey found this many views.
+    min_place_views: int = Field(default=6, ge=2)
+    # Finding a view again by its features, at this picture width.
+    features: int = Field(default=1200, ge=50)
+    feature_width: int = Field(default=960, ge=160)
+    min_matches: int = Field(default=12, ge=4)
+    # Below this share of floor-colored pixels a picture is a close-up or the crowd.
+    min_floor_share: float = Field(default=0.25, ge=0, le=1)
+    # So is one where the median person is this much of its height: 0.6 to 0.9 in close-ups, at
+    # most 0.37 where the court was found.
+    close_up_height: float = Field(default=0.5, gt=0)
+
+
+class TrajectoryConfig(BaseModel):
+    """trajectories.py. Noise: measured on g001-a and g002-a boxes. Foot height: 85 hand-read
+    people in g001-a, g002-a and g006-a. The rest: tuned on simulated players
+    (tests/test_trajectories.py)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    rate_hz: float = Field(default=10.0, gt=0)
+    # The middle between the shoes lies this share of the box's height above its bottom edge.
+    # Each film alone would have 0.055 to 0.07.
+    foot_height: float = Field(default=0.065, ge=0, lt=0.5)
+    # Error of a foot point in pixels: a fixed part and a part of the player's height.
+    noise_px: float = Field(default=0.5, gt=0)
+    noise_heights: float = Field(default=0.025, ge=0)
+    # For this long, frames repeat each other's error rather than adding knowledge.
+    noise_correlation_s: float = Field(default=0.1, gt=0)
+    # The player's usual box height is taken from this long around each moment.
+    height_window_s: float = Field(default=4.0, gt=0)
+    # How freely players change speed, (ft/s^2)^2 * s. Lower is smoother and rounds off cuts.
+    accel_density: float = Field(default=150.0, gt=0)
+    # Points this many standard deviations off the curve count a quarter. Above it, where
+    # jumps and hidden feet put them, sooner.
+    outlier_sigmas: float = Field(default=2.0, gt=0)
+    outlier_sigmas_up: float = Field(default=1.2, gt=0)
+    max_speed_ft_s: float = Field(default=30.0, gt=0)
+    # Longest hole within a path, and the shortest path worth showing.
+    max_gap_s: float = Field(default=1.0, gt=0)
+    min_path_s: float = Field(default=0.5, gt=0)
+    # Boxes that end this close to the picture's bottom edge are cut off: no feet.
+    edge_px: float = Field(default=2.0, ge=0)
+    # Foot points farther outside the lines say nothing about the game.
+    max_outside_ft: float = Field(default=15.0, ge=0)

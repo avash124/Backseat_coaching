@@ -1,4 +1,7 @@
-from fastapi import Depends, FastAPI, HTTPException
+import json
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.errors import ServerErrorMiddleware
@@ -7,7 +10,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.auth import current_user_id
 from app.config import get_settings
 from app.observability import init_sentry, running_commit
-from app.routers import jobs, results, uploads, videos, webhooks
+from app.routers import courts, jobs, results, uploads, videos, webhooks
 
 # On every answer, errors included. Many hold signed links to film, and whoever has such a link
 # can watch it: no cache may keep one, and no search engine may list one.
@@ -31,7 +34,7 @@ class PrivateAnswers:
         await self.app(scope, receive, send_private)
 
 
-# The largest honest body is one file name, or 100 part numbers: not even 2 KB.
+# The largest honest body is a court clicked in 12 frames, with every landmark in each: 25 KB.
 MAX_BODY_BYTES = 64 * 1024
 
 
@@ -83,9 +86,18 @@ app.add_middleware(
 )
 app.add_middleware(PrivateAnswers)
 
+
+@app.exception_handler(RequestValidationError)
+def unusable_request(request: Request, exc: RequestValidationError) -> Response:
+    """FastAPI's own answer, without the input it quotes. That can be long, and it can hold what
+    JSON has no words for, such as NaN: the answer would be a crash instead of a 422."""
+    errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+    return Response(json.dumps({"detail": errors}), 422, media_type="application/json")
+
+
 # The sign-in is checked here too, so that it comes before the endpoints' own dependencies. When
 # Supabase hangs, requests wait for its keys, and they must not hold a database turn meanwhile.
-for router in (uploads.router, jobs.router, results.router, videos.router):
+for router in (uploads.router, jobs.router, results.router, videos.router, courts.router):
     app.include_router(router, dependencies=[Depends(current_user_id)])
 app.include_router(webhooks.router)
 

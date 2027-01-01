@@ -18,6 +18,7 @@ from tracking.motion import (
     plausible,
     sample_gray_frames,
     shift_and_zoom,
+    turn_and_zoom,
 )
 from tracking.schemas import CameraMotionArtifact
 from tracking.tests.test_decode import write_turned
@@ -55,6 +56,44 @@ def test_recovers_a_zoom_and_downscales_large_frames():
     corners = np.array([[200.0, 100.0], [1700.0, 950.0]])
     expected = corners * 1.03 - np.array([0.03 * 960, 0.03 * 540])
     assert apply_homography(estimate.H, corners) == pytest.approx(expected, abs=1.5)
+
+
+def test_points_in_one_half_of_the_picture_still_give_the_other_half():
+    """Where people hide the floor, a free homography guesses; a camera that turns doesn't."""
+    size, focal = (640, 360), 900.0
+    to_centre = np.array([[1, 0, -320], [0, 1, -180], [0, 0, 1.0]])
+    turn = cv2.Rodrigues(np.array([0.002, 0.03, 0.001]))[0]
+    lens = np.diag((focal, focal, 1.0))
+    H = np.linalg.inv(to_centre) @ lens @ turn @ np.linalg.inv(lens) @ to_centre
+    rng = np.random.default_rng(0)
+    src = rng.uniform((0, 0), (640, 150), (300, 2))
+    dst = apply_homography(H, src) + rng.normal(0, 0.3, (300, 2))
+    corners = [[20, 350], [620, 350]]
+    fitted, before, after = turn_and_zoom(src, dst, size, focal)
+    assert after / before == pytest.approx(1.0, abs=0.01)
+    error = apply_homography(fitted, corners) - apply_homography(H, corners)
+    assert np.abs(error).max() < 0.3
+
+
+@pytest.mark.parametrize("skew", [0.0, 0.03], ids=["turn and zoom", "something else"])
+def test_noisy_pictures_seen_in_part_give_the_whole_movement(skew):
+    scene = texture(900, 1500, seed=11)
+
+    def look(tilt, pan, focal, skew, seed):
+        turn = cv2.Rodrigues(np.array([tilt, pan, 0.0]))[0]
+        lens = np.array([[focal, skew * focal, 320], [0, focal, 180], [0, 0, 1.0]])
+        H = lens @ turn @ np.linalg.inv([[900, 0, 750], [0, 900, 450], [0, 0, 1.0]])
+        picture = cv2.warpPerspective(scene, H, (640, 360)).astype(float)
+        picture += np.random.default_rng(seed).normal(0, 25, picture.shape)
+        return np.clip(picture, 0, 255).astype(np.uint8), H
+
+    (prev, A), (current, B) = look(0, 0, 900, 0, 1), look(0.004, 0.02, 905, skew, 2)
+    mask = np.zeros((360, 640), np.uint8)
+    mask[:140] = 255
+    estimate = estimate_motion(prev, current, mask)
+    corners = [[20, 10], [620, 10], [20, 350], [620, 350]]
+    error = apply_homography(estimate.H, corners) - apply_homography(B @ np.linalg.inv(A), corners)
+    assert np.abs(error).max() < (2.0 if skew else 0.3)
 
 
 def test_mask_keeps_a_large_moving_person_out_of_the_estimate():
@@ -147,6 +186,9 @@ def test_static_overlay_is_found_only_when_the_camera_moves():
     x1, y1, x2, y2 = boxes[0]
     assert x1 <= 262 and y1 <= 302 and x2 >= 378 and y2 >= 338
     assert (x2 - x1) * (y2 - y1) < 3 * 120 * 40
+    # Still found if the broadcast leaves it out of a replay.
+    without = [scene[300:660, k * 50 : k * 50 + 640] for k in range(2)]
+    assert detect_static_overlays(frames + without, MotionConfig()) == pytest.approx(boxes, abs=8)
     # A fixed camera: everything is static, so nothing is reported.
     assert detect_static_overlays([frames[0]] * 12, MotionConfig()) == []
 

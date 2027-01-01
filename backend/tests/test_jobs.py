@@ -137,6 +137,7 @@ def test_a_running_job(client, job):
         "id": str(job.id),
         "video_id": str(job.video_id),
         "status": "processing",
+        "kind": "analysis",
         "pipeline_version": None,
         "error": None,
         "can_retry": False,

@@ -1,14 +1,13 @@
 """The coach's games: the list, deleting, re-analyzing, and the links on the results page."""
 
-import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from botocore.exceptions import ClientError
-from sqlalchemy import event, select, text
+from conftest import Gate, wait_until_blocked
+from sqlalchemy import event, select
 
 from app import outcomes, storage
 from app.db import Base, SessionLocal, engine
@@ -16,36 +15,6 @@ from app.models import Artifact, Play, User, Video
 from tracking.remote import job as gpu_job
 
 BOB = {"x-test-user": "bob"}
-MP4 = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom"
-
-
-@pytest.fixture
-def game(client, s3, gpu, finish):
-    """Brings a new game into a status the way the app does, and returns its id."""
-
-    def make(status: str, data: bytes = MP4) -> str:
-        body = {"filename": f"{status}.mp4", "size_bytes": len(data)}
-        vid = client.post("/uploads", json=body).json()["video_id"]
-        part = client.post(f"/uploads/{vid}/parts", json={"part_numbers": [1]}).json()["parts"][0]
-        s3.put(part["url"], data)
-        if status == "uploading":
-            return vid
-        if status == "cancelled":
-            assert client.delete(f"/uploads/{vid}").status_code == 204
-            return vid
-        confirmed = client.post(f"/uploads/{vid}/confirm")
-        if status == "rejected":
-            assert confirmed.status_code == 422
-            return vid
-        # The GPU job has uploaded its files. While "processing" it just hasn't reported yet.
-        outcome = finish(gpu.requests[-1])
-        if status == "failed":
-            outcome.update(status="failed", error="RuntimeError: no frames")
-        if status != "processing":
-            _report(outcome)
-        return vid
-
-    return make
 
 
 def _report(outcome: dict) -> None:
@@ -64,33 +33,6 @@ def _rows() -> dict[str, list[str]]:
     tables = Base.metadata.sorted_tables
     with engine.connect() as conn:
         return {t.name: sorted(map(repr, conn.execute(select(t)))) for t in tables}
-
-
-class Gate:
-    """Wraps a function so that a call stops at the door until the test opens it."""
-
-    def __init__(self, function):
-        self.function = function
-        self.reached, self.opened = threading.Event(), threading.Event()
-
-    def __call__(self, *args):
-        self.reached.set()
-        assert self.opened.wait(10)
-        return self.function(*args)
-
-
-def _wait_until_blocked() -> None:
-    """Returns once some session is waiting for another one's row lock."""
-    waiting = text(
-        "SELECT count(*) FROM pg_stat_activity"
-        " WHERE datname = current_database() AND wait_event_type = 'Lock'"
-    )
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        for _ in range(500):
-            if conn.scalar(waiting):
-                return
-            time.sleep(0.01)
-    raise AssertionError("nobody is waiting for a lock")
 
 
 # --- GET /videos ---
@@ -286,7 +228,7 @@ def test_delete_waits_for_an_outcome_that_is_being_applied(
         reported = pool.submit(_report, finish(gpu.requests[-1]))
         assert copy.reached.wait(10)
         deleted = pool.submit(client.delete, f"/videos/{vid}")
-        _wait_until_blocked()
+        wait_until_blocked()
         copy.opened.set()
         reported.result(10)
         assert deleted.result(10).status_code == 204
@@ -306,7 +248,7 @@ def test_outcome_that_arrives_during_a_delete_publishes_nothing(
         deleted = pool.submit(client.delete, f"/videos/{vid}")
         assert delete.reached.wait(10)
         reported = pool.submit(_report, finish(gpu.requests[-1]))
-        _wait_until_blocked()
+        wait_until_blocked()
         delete.opened.set()
         assert deleted.result(10).status_code == 204
         reported.result(10)
@@ -331,7 +273,7 @@ def test_delete_during_a_launch_does_not_leave_the_job_running(
         deleted = pool.submit(client.delete, f"/videos/{vid}")
         assert delete.reached.wait(10)
         spawn.opened.set()
-        _wait_until_blocked()
+        wait_until_blocked()
         delete.opened.set()
         assert deleted.result(10).status_code == 204
         launched.result(10)
@@ -385,7 +327,7 @@ def test_double_clicking_reprocess_starts_one_job(client, s3, gpu, game, monkeyp
         first = pool.submit(client.post, f"/videos/{vid}/reprocess")
         assert check.reached.wait(10)
         second = pool.submit(client.post, f"/videos/{vid}/reprocess")
-        _wait_until_blocked()
+        wait_until_blocked()
         check.opened.set()
         assert (first.result(10).status_code, second.result(10).status_code) == (200, 409)
     assert len(gpu.requests) == 2  # the first analysis and one more
@@ -410,6 +352,7 @@ def test_results_link_the_overlay(client, db, game):
         "status": "done",
         "video_url": f"https://s3.test/videos/{vid}/raw.mp4",
         "overlay_url": f"https://s3.test/{key}",
+        "topdown_url": None,
         "plays": [],
     }
 

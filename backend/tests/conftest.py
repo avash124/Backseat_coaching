@@ -7,6 +7,8 @@ touches the network.
 """
 
 import os
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -51,7 +53,7 @@ from fastapi import Header
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from app import launcher, storage
+from app import launcher, outcomes, storage
 from app.auth import current_user_id
 from app.db import Base, SessionLocal, engine
 from app.main import app
@@ -187,28 +189,45 @@ def s3(monkeypatch) -> FakeS3:
 class FakeModal:
     """Stand-in for the parts of the `modal` module that app.launcher uses.
 
-    Call ids are fc-1, fc-2, ... in launch order. A call is still running until the test puts
-    its outcome, or an exception to raise, in `results`.
+    Call ids are fc-1, fc-2, ... in launch order, whatever the function. A call is still running
+    until the test puts its outcome, or an exception to raise, in `results`.
     """
 
     exception = modal.exception
 
     def __init__(self):
         self.requests: list[dict] = []
+        self.functions: list[str] = []  # the function that each of the requests went to
         self.results: dict[str, dict | Exception] = {}
         self.cancelled: list[str] = []
         self.launch_error: Exception | None = None
         self.target: tuple | None = None  # (app, function, environment) of the last launch
         self.Function = SimpleNamespace(from_name=self._function)
         self.FunctionCall = SimpleNamespace(from_id=self._call)
+        self.stages: set[str] = set()  # the folders on the volume "nextup-stages"
+        self.volume_error: Exception | None = None
+        self.Volume = SimpleNamespace(from_name=self._volume)
 
     def _function(self, app_name, name, *, environment_name=None):
         self.target = (app_name, name, environment_name)
         return SimpleNamespace(spawn=self._spawn)
 
+    def _volume(self, name, *, environment_name=None):
+        assert (name, environment_name) == ("nextup-stages", "main")
+        return SimpleNamespace(remove_file=self._remove_file)
+
+    def _remove_file(self, path, recursive=False):
+        if self.volume_error:
+            raise self.volume_error
+        if path not in self.stages:
+            raise FileNotFoundError(path)
+        assert recursive, "it is a folder"
+        self.stages.remove(path)
+
     def _spawn(self, request):
         if self.launch_error:
             raise self.launch_error
+        self.functions.append(self.target[1])
         self.requests.append(request)
         return self._call(f"fc-{len(self.requests)}")
 
@@ -242,7 +261,20 @@ def finish(s3):
     def _finish(request: dict, **changes) -> dict:
         for name, upload in request["uploads"].items():
             s3.objects[urlsplit(upload["url"]).path.lstrip("/")] = f"new {name}".encode()
-        tracking = "decode1.detect1.track1.post1"
+        court = "court" in request
+        # With a court, people outside of it aren't tracked, so its version is part of the others.
+        tracking = "decode1.detect1.reg1.track1.post1" if court else "decode1.detect1.track1.post1"
+        mapped = {
+            "artifacts": [
+                {"name": f"{stage}.json", "stage": stage, "stage_version": f"{tracking}.{stage}-1",
+                 "type": stage, "bytes": 20, "raw_bytes": 200, "content_encoding": "gzip"}
+                for stage in ("trajectories", "topdown")
+            ],
+            "court": {
+                "mapped_fraction": 0.9, "length_ft": 85.5, "length_source": "measured",
+                "gaps": [{"start_s": 10.0, "end_s": 16.0, "reason": "drifted"}],
+            },
+        }  # fmt: skip
         return {
             "job_id": request["job_id"],
             "video_id": request["video_id"],
@@ -258,7 +290,9 @@ def finish(s3):
                 {"name": "overlay.json", "stage": "overlay",
                  "stage_version": f"{tracking}.overlay-1", "type": "overlay", "bytes": 16,
                  "raw_bytes": 160, "content_encoding": "gzip"},
+                *(mapped["artifacts"] if court else []),
             ],
+            **({"court": mapped["court"]} if court else {}),
             "tracks": [
                 {"track_id": 0, "role": "player", "start_s": 0.0, "end_s": 41.5},
                 {"track_id": 3, "role": "referee", "start_s": 2.0, "end_s": 60.0},
@@ -275,6 +309,102 @@ def finish(s3):
         }
 
     return _finish
+
+
+# A solved high-school court, 85.5 ft long, as check_court reports it.
+SOLUTION = {
+    "schema_version": "court-solution-1",
+    "solver_version": "court-solver-v1",
+    "court": {
+        "level": "hs", "length_ft": 85.5, "width_ft": 50.0, "length_source": "measured",
+        "lane_width_ft": 12.0, "three_radius_ft": 19.75, "three_corner_ft": 19.75,
+        "ft_line_from_baseline_ft": 19.0, "basket_from_baseline_ft": 5.25,
+        "circle_radius_ft": 6.0, "restricted_radius_ft": None,
+    },
+    "image_size": [1920, 1080],
+    "camera_model": "panorama",
+    "frame_params": ["x0", "y0"],
+    "line_style": "dark",
+    "exclude_lines": [],
+    "keyframes": [
+        {"timestamp_s": 12.5, "camera": {"f": 1500.25}, "alignment": 0.9,
+         "landmarks": {"center": [960.5, 540.0]}}
+    ],
+}  # fmt: skip
+
+
+def checked(request: dict, **changes) -> dict:
+    """What check_court answers when the clicks fit."""
+    line = {"name": "halfcourt", "points": [[960.0, 300.0], [962.5, 900.0]]}
+    return {
+        "calibration_id": request["calibration_id"],
+        "status": "solved",
+        "error": None,
+        "solution": SOLUTION,
+        "problems": [],
+        "preview": [{"timestamp_s": 12.5, "lines": [line]}],
+        **changes,
+    }
+
+
+MP4 = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom"
+
+
+@pytest.fixture
+def game(client, s3, gpu, finish):
+    """Brings a new game into a status the way the app does, and returns its id."""
+
+    def make(status: str, data: bytes = MP4) -> str:
+        body = {"filename": f"{status}.mp4", "size_bytes": len(data)}
+        vid = client.post("/uploads", json=body).json()["video_id"]
+        part = client.post(f"/uploads/{vid}/parts", json={"part_numbers": [1]}).json()["parts"][0]
+        s3.put(part["url"], data)
+        if status == "uploading":
+            return vid
+        if status == "cancelled":
+            assert client.delete(f"/uploads/{vid}").status_code == 204
+            return vid
+        confirmed = client.post(f"/uploads/{vid}/confirm")
+        if status == "rejected":
+            assert confirmed.status_code == 422
+            return vid
+        # The GPU job has uploaded its files. While "processing" it just hasn't reported yet.
+        outcome = finish(gpu.requests[-1])
+        if status == "failed":
+            outcome.update(status="failed", error="RuntimeError: no frames")
+        if status != "processing":
+            with SessionLocal() as db:
+                outcomes.apply_outcome(db, outcome)
+        return vid
+
+    return make
+
+
+class Gate:
+    """Wraps a function so that a call stops at the door until the test opens it."""
+
+    def __init__(self, function):
+        self.function = function
+        self.reached, self.opened = threading.Event(), threading.Event()
+
+    def __call__(self, *args):
+        self.reached.set()
+        assert self.opened.wait(10)
+        return self.function(*args)
+
+
+def wait_until_blocked() -> None:
+    """Returns once some session is waiting for another one's row lock."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        for _ in range(500):
+            if conn.scalar(waiting):
+                return
+            time.sleep(0.01)
+    raise AssertionError("nobody is waiting for a lock")
 
 
 @pytest.fixture

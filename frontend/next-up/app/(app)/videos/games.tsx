@@ -113,6 +113,16 @@ function GameRow({ game, list }: GameProps) {
               Watch
             </Link>
           )}
+          {status === "done" && (
+            <Link
+              href={`/videos/${id}/court`}
+              prefetch
+              aria-label={`Court setup for ${filename}`}
+              className={cn(buttonVariants({ variant: "outline" }))}
+            >
+              Court setup
+            </Link>
+          )}
           {status === "processing" && (
             <Link
               href={`/jobs/${job_id}`}
