@@ -188,7 +188,9 @@ def test_static_overlay_is_found_only_when_the_camera_moves():
     assert (x2 - x1) * (y2 - y1) < 3 * 120 * 40
     # Still found if the broadcast leaves it out of a replay.
     without = [scene[300:660, k * 50 : k * 50 + 640] for k in range(2)]
-    assert detect_static_overlays(frames + without, MotionConfig()) == pytest.approx(boxes, abs=8)
+    replay_boxes = detect_static_overlays(frames + without, MotionConfig())
+    assert len(replay_boxes) == 1
+    assert replay_boxes[0] == pytest.approx(boxes[0], abs=8)
     # A fixed camera: everything is static, so nothing is reported.
     assert detect_static_overlays([frames[0]] * 12, MotionConfig()) == []
 
