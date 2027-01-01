@@ -35,6 +35,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +53,7 @@ CALIBRATION_SCHEMA = "court-calibration-1"
 COURT_SCALE_FT = 50.0  # court coordinates are divided by this inside the optimizer
 G_PARAMS = tuple(f"g{i}" for i in range(8))
 PANORAMA_PARAMS = ("x", "y", "z", "r0", "r1", "r2", "f", "u0", "v0")
+PINHOLE_PARAMS = ("x", "y", "z", "r0", "r1", "r2", "f", "k1")
 PANORAMA_STARTS = 5  # best grid poses that get a full fit; the closest fit wins
 # Sanity gate (solution_problems). Good g001 solves align at about 0.75, but only with the
 # right court length: 2 ft short costs 0.25. In 324 solves with 2 to 6 px of click noise, none
@@ -274,6 +276,53 @@ class PanoramaCamera(_CameraBase):
         }
 
 
+@dataclass(frozen=True, eq=False)
+class PinholeCamera(_CameraBase):
+    """A planar camera described by where it stands, for solving only: ``planar()`` is kept.
+
+    With square pixels and the lens centered on the picture, 7 numbers describe a view and not
+    8. That steadies a solve from a few noisy clicks, and views that share a tripod can share
+    its position.
+    """
+
+    position: tuple[float, float, float]
+    rvec: tuple[float, float, float]
+    f: float
+    image_size: tuple[int, int]
+    k1: float = 0.0
+    kind = "pinhole"
+    PARAMS = PINHOLE_PARAMS
+
+    @cached_property
+    def _planar(self) -> PlanarCamera:
+        R = cv2.Rodrigues(np.asarray(self.rvec, dtype=np.float64))[0]
+        width, height = self.image_size
+        K = np.array([[self.f, 0, width / 2], [0, self.f, height / 2], [0, 0, 1.0]])
+        # Not divided by G[2, 2], which is 0 or less if center court is beside or behind the
+        # camera: apply_h tells the front from the back by the sign.
+        G = K @ np.column_stack((R[:, 0], R[:, 1], -R @ np.asarray(self.position)))
+        return PlanarCamera(G, Distortion.centered(width, height, self.k1))
+
+    def planar(self) -> PlanarCamera:
+        return self._planar
+
+    def court_to_image(self, points_ft: np.ndarray) -> np.ndarray:
+        return self._planar.court_to_image(points_ft)
+
+    def image_to_court(self, points_px: np.ndarray) -> np.ndarray:
+        return self._planar.image_to_court(points_px)
+
+    def vector(self, names) -> np.ndarray:
+        values = dict(zip(PINHOLE_PARAMS, (*self.position, *self.rvec, self.f, self.k1), strict=True))
+        return np.array([values[n] for n in names], dtype=np.float64)
+
+    def with_vector(self, names, values) -> PinholeCamera:
+        v = dict(zip(PINHOLE_PARAMS, self.vector(PINHOLE_PARAMS), strict=True))
+        v.update(zip(names, (float(x) for x in values), strict=True))
+        position, rvec = (v["x"], v["y"], v["z"]), (v["r0"], v["r1"], v["r2"])
+        return PinholeCamera(position, rvec, v["f"], self.image_size, v["k1"])
+
+
 Camera = PlanarCamera | PanoramaCamera
 CameraModel = PlanarCamera  # backwards-compatible name
 
@@ -394,6 +443,10 @@ class LineMatches:
     weight: np.ndarray  # (N,)
     names: list[str] = field(default_factory=list)
 
+    @cached_property
+    def end(self) -> np.ndarray:
+        return np.array([_end(name) for name in self.names])
+
     @classmethod
     def empty(cls) -> LineMatches:
         z = np.zeros((0, 2))
@@ -428,6 +481,16 @@ class FitResult:
     rms_px: float
     landmark_residuals_px: list[dict[str, float]]
     success: bool
+    length_ft: float  # the spec's, or the fitted one with ``fit_length``
+    # One sigma of the fitted length per pixel of noise; infinite if nothing holds it.
+    length_sigma_ft: float = math.inf
+
+
+def _end(name: str) -> int:
+    """-1 for what moves with the left baseline, 1 with the right one, 0 at midcourt.
+
+    The sidelines grow with the court but stay the same line, so they count as 0."""
+    return -("left" in name) + ("right" in name)
 
 
 def _local_scale(camera, points_ft: np.ndarray, normals_ft: np.ndarray) -> np.ndarray:
@@ -436,11 +499,16 @@ def _local_scale(camera, points_ft: np.ndarray, normals_ft: np.ndarray) -> np.nd
     return np.linalg.norm(b - a, axis=1) / 0.5
 
 
-def _view_residuals(camera, obs: ViewObservations, spec: CourtSpec, landmarks: dict) -> list:
+def _view_residuals(
+    camera, obs: ViewObservations, spec: CourtSpec, landmarks: dict, longer_ft: float = 0.0
+) -> list:
     out = []
     if obs.landmarks:
         names = list(obs.landmarks)
-        pred = camera.court_to_image(np.array([landmarks[n] for n in names]))
+        court = np.array([landmarks[n] for n in names])
+        if longer_ft:
+            court[:, 0] += [_end(n) * longer_ft / 2 for n in names]
+        pred = camera.court_to_image(court)
         out.append(obs.landmark_weight * (pred - np.array([obs.landmarks[n] for n in names])).ravel())
     for group in obs.lines:
         court = camera.image_to_court(np.array(group.points, dtype=np.float64))
@@ -461,8 +529,13 @@ def _view_residuals(camera, obs: ViewObservations, spec: CourtSpec, landmarks: d
         out.append(d * _local_scale(camera, court, normal))
     m = obs.matches
     if len(m.court):
-        base = camera.court_to_image(m.court)
-        t = camera.court_to_image(m.court + 0.25 * m.tangent) - base
+        court = m.court
+        if longer_ft:
+            court = court + np.outer(m.end, (longer_ft / 2, 0.0))
+        # Both ends of the tangents in one call: this is the inner loop of every fit.
+        both = camera.court_to_image(np.vstack((court, court + 0.25 * m.tangent)))
+        base = both[: len(court)]
+        t = both[len(court) :] - base
         n = np.column_stack((-t[:, 1], t[:, 0]))
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
         out.append(m.weight * ((m.image - base) * n).sum(axis=1))
@@ -473,6 +546,59 @@ def _view_residuals(camera, obs: ViewObservations, spec: CourtSpec, landmarks: d
     return out
 
 
+def _project_many(cameras: list, points_ft: np.ndarray) -> np.ndarray:
+    """(B, N, 2) pixels of (B, N, 2) court points, each row through its own camera."""
+    X, Y = points_ft[..., 0], points_ft[..., 1]
+    if cameras[0].kind == "panorama":
+        R = np.stack([c.R for c in cameras])
+        position = np.array([c.position for c in cameras])[:, None]
+        f, u0, v0 = np.array([(c.f, c.u0, c.v0) for c in cameras]).T[..., None]
+        world = np.stack((X, Y, np.zeros_like(X)), axis=-1) - position
+        d = world @ R.transpose(0, 2, 1)
+        horizontal = np.hypot(d[..., 0], d[..., 2])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            theta = np.arctan2(d[..., 0], d[..., 2])
+            out = np.stack((u0 + f * theta, v0 + f * d[..., 1] / horizontal), axis=-1)
+        out[(np.abs(theta) > 1.75) | (horizontal < 1e-9)] = np.nan
+        return out
+    planar = [c.planar() for c in cameras]
+    q = np.stack((X, Y, np.ones_like(X)), axis=-1) @ np.stack([c.G.T for c in planar])
+    lens = planar[0].distortion
+    center = np.array((lens.cx, lens.cy))
+    k1 = np.array([c.distortion.k1 for c in planar])[:, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = (q[..., :2] / q[..., 2:] - center) / lens.scale
+        ru = np.sqrt((u * u).sum(axis=-1))
+        # Distortion.distort for k2 = 0, written so that k1 = 0 needs no case of its own.
+        rest = 1.0 - 4.0 * k1 * ru * ru
+        factor = np.where(rest > 0, 2.0 / (1.0 + np.sqrt(rest)), 0.5 / (k1 * ru * ru))
+        out = center + u * (factor * lens.scale)[..., None]
+    out[q[..., 2] <= 1e-12] = np.nan
+    return out
+
+
+def _many_residuals(
+    cameras: list, obs: ViewObservations, landmarks: dict, longer: np.ndarray
+) -> np.ndarray:
+    """(B, M) residuals of ``_view_residuals`` for B variants of one view's camera and length."""
+    names, m = list(obs.landmarks), obs.matches
+    clicked = np.array([landmarks[n] for n in names]).reshape(-1, 2)
+    court = np.vstack((clicked, m.court, m.court + 0.25 * m.tangent))
+    ends = np.concatenate(([_end(n) for n in names], m.end, m.end))
+    points = np.repeat(court[None], len(cameras), axis=0)
+    points[..., 0] += longer[:, None] / 2 * ends
+    pixels = _project_many(cameras, points)
+    split = len(names), len(names) + len(m.court)
+    pred, base, ahead = np.split(pixels, split, axis=1)
+    target = np.array(list(obs.landmarks.values()), dtype=np.float64).reshape(-1, 2)
+    clicks = obs.landmark_weight * (pred - target)
+    t = ahead - base
+    n = np.stack((-t[..., 1], t[..., 0]), axis=-1)
+    n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-12)
+    lines = m.weight * ((m.image - base) * n).sum(axis=-1)
+    return np.concatenate((clicks.reshape(len(cameras), -1), lines), axis=1)
+
+
 def fit_views(
     spec: CourtSpec,
     views: list[ViewObservations],
@@ -481,11 +607,13 @@ def fit_views(
     shared: tuple[str, ...] = (),
     f_scale_px: float = 2.0,
     max_nfev: int = 400,
+    fit_length: bool = False,
 ) -> FitResult:
     """Fit ``shared`` parameters (one value for all views) and ``per_view`` ones (per view).
 
     Starts from ``cameras`` (one per view); every other parameter stays fixed. Pixel
     residuals with a soft-L1 loss, so a wrong click or a stray line match costs little.
+    ``fit_length`` also fits the court length (landmarks and line matches only).
     """
     landmarks = spec.landmarks()
     for obs in views:
@@ -494,7 +622,9 @@ def fit_views(
             raise ValueError(f"Unknown landmark names: {sorted(unknown)}")
     n_shared, n_view = len(shared), len(per_view)
     x0 = np.concatenate(
-        [cameras[0].vector(shared)] + [cam.vector(per_view) for cam in cameras]
+        [cameras[0].vector(shared)]
+        + [cam.vector(per_view) for cam in cameras]
+        + [np.zeros(1 if fit_length else 0)]
     )
 
     def unpack(x):
@@ -507,18 +637,69 @@ def fit_views(
     def fun(x):
         parts = []
         for cam, obs in zip(unpack(x), views, strict=True):
-            parts += _view_residuals(cam, obs, spec, landmarks)
+            parts += _view_residuals(cam, obs, spec, landmarks, x[-1] if fit_length else 0.0)
         r = np.concatenate(parts) if parts else np.zeros(1)
         return np.nan_to_num(r, nan=200.0, posinf=200.0, neginf=-200.0)
 
+    def jac(x):
+        """The forward differences scipy would take, but in one go, and without moving the
+        cameras of the views that a parameter doesn't belong to."""
+        steps = np.sqrt(np.finfo(float).eps) * np.where(x < 0, -1.0, 1.0) * np.maximum(1, abs(x))
+        steps = (x + steps) - x
+        rows = []
+        for i, (cam, obs) in enumerate(zip(unpack(x), views, strict=True)):
+            own = n_shared + i * n_view
+            columns = [*range(n_shared), *range(own, own + n_view)]
+            variants = [cam]
+            for name, column in zip((*shared, *per_view), columns, strict=True):
+                variants.append(cam.with_vector((name,), (x[column] + steps[column],)))
+            longer = np.zeros(len(variants))
+            if fit_length:
+                columns.append(len(x) - 1)
+                variants.append(cam)
+                longer = np.full(len(variants), x[-1])
+                longer[-1] += steps[-1]
+            r = np.nan_to_num(
+                _many_residuals(variants, obs, landmarks, longer),
+                nan=200.0, posinf=200.0, neginf=-200.0,
+            )
+            block = np.zeros((r.shape[1], len(x)))
+            block[:, columns] = ((r[1:] - r[0]) / steps[columns, None]).T
+            rows.append(block)
+        return np.vstack(rows)
+
+    # Line points and priors, and the homography's parameters, take scipy's slower way.
+    batched = all(
+        cam.kind != "planar" and not obs.lines and not (obs.prior and obs.prior_weight > 0)
+        for cam, obs in zip(cameras, views, strict=True)
+    )
+    batched = batched and any(obs.landmarks or len(obs.matches.court) for obs in views)
+    sigma = math.inf
     if len(x0):
         result = least_squares(
-            fun, x0, loss="soft_l1", f_scale=f_scale_px, x_scale="jac", max_nfev=max_nfev
+            fun,
+            x0,
+            jac if batched else "2-point",
+            loss="soft_l1",
+            f_scale=f_scale_px,
+            x_scale="jac",
+            max_nfev=max_nfev,
         )
         x, success = result.x, bool(result.success)
+        if fit_length:
+            # What is left of the length's column once every other parameter has done its best.
+            others, own = result.jac[:, :-1], result.jac[:, -1]
+            others = others / np.maximum(np.linalg.norm(others, axis=0), 1e-12)
+            left = own - others @ np.linalg.lstsq(others, own, rcond=None)[0]
+            sigma = 1.0 / max(float(np.linalg.norm(left)), 1e-12)
     else:
         x, success = x0, True
     cams = unpack(x)
+    length_ft = spec.length_ft
+    if fit_length:
+        length_ft += float(x[-1])
+        court = replace(spec, length_ft=min(max(length_ft, 61.0), 110.0))
+        landmarks = court.landmarks()
     per_view_res = []
     for cam, obs in zip(cams, views, strict=True):
         res = {}
@@ -527,7 +708,8 @@ def fit_views(
             res[name] = float(np.linalg.norm(pred - np.asarray(xy)))
         per_view_res.append(res)
     r = fun(x)
-    return FitResult(cams, float(np.sqrt(np.mean(r * r))), per_view_res, success)
+    rms = float(np.sqrt(np.mean(r * r)))
+    return FitResult(cams, rms, per_view_res, success, length_ft, sigma)
 
 
 # --------------------------------------------------------------------- initial cameras
@@ -547,6 +729,25 @@ def planar_from_landmarks(
     return PlanarCamera(G / G[2, 2], dist)
 
 
+@lru_cache(maxsize=8)
+def _panorama_grid(half_length: float, half_width: float, width: int) -> list[PanoramaCamera]:
+    grid = []
+    for x, back, h, fr in itertools.product(
+        np.linspace(-half_length * 0.75, half_length * 0.75, 7),
+        (3.0, 10.0, 20.0, 35.0, 60.0),
+        (8.0, 15.0, 25.0, 40.0),
+        (0.3, 0.5, 0.8),
+    ):
+        position = (float(x), -half_width - back, h)
+        targets = [(tx, 0.0, 0.0) for tx in (-30.0, -15.0, 0.0, 15.0, 30.0)]
+        # Level: one heading is enough, because turning the camera only shifts u0.
+        targets.append((position[0], 0.0, h))
+        for target in targets:
+            rvec = look_at_rvec(position, target)
+            grid.append(PanoramaCamera(position, rvec, fr * width, 0.0, 0.0))
+    return grid
+
+
 def panorama_from_observations(
     spec: CourtSpec, obs: ViewObservations, image_size: tuple[int, int]
 ) -> PanoramaCamera:
@@ -564,29 +765,17 @@ def panorama_from_observations(
     landmarks = spec.landmarks()
     court = np.array([landmarks[n] for n in obs.landmarks])
     clicks = np.array(list(obs.landmarks.values()))
-    starts = []
-    for x, back, h, fr in itertools.product(
-        np.linspace(-spec.half_length * 0.75, spec.half_length * 0.75, 7),
-        (3.0, 10.0, 20.0, 35.0, 60.0),
-        (8.0, 15.0, 25.0, 40.0),
-        (0.3, 0.5, 0.8),
-    ):
-        position = (float(x), -spec.half_width - back, h)
-        targets = [(tx, 0.0, 0.0) for tx in (-30.0, -15.0, 0.0, 15.0, 30.0)]
-        # Level: one heading is enough, because turning the camera only shifts u0.
-        targets.append((position[0], 0.0, h))
-        for target in targets:
-            cam = PanoramaCamera(position, look_at_rvec(position, target), fr * width, 0.0, 0.0)
-            miss = clicks - cam.court_to_image(court)
-            offset = np.median(miss, axis=0)
-            if np.isfinite(offset).all():  # else a clicked landmark is behind this camera
-                cost = float(np.sum(np.minimum((miss - offset) ** 2, 1e4)))
-                starts.append((cost, cam.with_vector(("u0", "v0"), offset)))
-    starts.sort(key=lambda start: start[0])
+    grid = _panorama_grid(spec.half_length, spec.half_width, width)
+    miss = clicks - _project_many(grid, np.repeat(court[None], len(grid), axis=0))
+    offsets = np.median(miss, axis=1)
+    costs = np.minimum((miss - offsets[:, None]) ** 2, 1e4).sum(axis=(1, 2))
+    # Not finite where a clicked landmark is behind the camera.
+    best = [i for i in np.argsort(costs, kind="stable") if np.isfinite(costs[i])]
+    starts = [grid[i].with_vector(("u0", "v0"), offsets[i]) for i in best[:PANORAMA_STARTS]]
     # A good start converges within 100 evaluations; the cap stops a diverging one.
     fits = [
         fit_views(spec, [obs], [cam], PANORAMA_PARAMS, f_scale_px=3.0, max_nfev=200)
-        for _, cam in starts[:PANORAMA_STARTS]
+        for cam in starts
     ]
     return min(fits, key=lambda fit: fit.rms_px).cameras[0]
 
@@ -598,6 +787,8 @@ class MatchStats:
     matched: int
     inliers: int
     median_px: float | None
+    # Line name -> (visible, inliers).
+    by_line: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def alignment(self) -> float:
@@ -708,11 +899,19 @@ def match_lines(
     image = proj[sel] + offset[good, None] * n_img[sel]
     dist = np.abs(offset[good])
     matches = LineMatches(pts[sel], tans[sel], image, np.ones(len(sel)), [names[i] for i in sel])
+    shown = [names[i] for i in idx]
+    near = np.zeros(len(idx), dtype=bool)
+    near[np.flatnonzero(good)] = dist <= inlier_px
+    by_line = {n: (0, 0) for n in shown}
+    for name, inlier in zip(shown, near, strict=True):
+        seen, on = by_line[name]
+        by_line[name] = (seen + 1, on + int(inlier))
     stats = MatchStats(
         visible=len(idx),
         matched=int(good.sum()),
         inliers=int((dist <= inlier_px).sum()),
         median_px=float(np.median(dist)) if len(dist) else None,
+        by_line=by_line,
     )
     return matches, stats
 

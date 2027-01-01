@@ -29,4 +29,6 @@ image = (
 
 weights_volume = modal.Volume.from_name("nextup-weights", create_if_missing=True)
 videos_volume = modal.Volume.from_name("nextup-videos", create_if_missing=True)
+# Finished pipeline stages of the production job, one folder per video (remote/job.py).
+stages_volume = modal.Volume.from_name("nextup-stages", create_if_missing=True)
 outputs_volume = modal.Volume.from_name("nextup-inference", create_if_missing=True)

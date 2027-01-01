@@ -1,27 +1,47 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useRef, useState } from "react";
 
 import { AnnotatedVideo } from "@/components/annotated-video";
 import { TryAgain } from "@/components/try-again";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { ApiError, api, errorMessage } from "@/lib/api";
+import { ApiError, api, errorMessage, type VideoResults } from "@/lib/api";
 import { formatTime, humanize } from "@/lib/format";
+import { finishedResults } from "@/lib/results";
 import { cn } from "@/lib/utils";
+
+/** How often to ask whether a game that is still being worked on is finished. */
+const POLL_MS = 10_000;
 
 export function Results({ videoId }: { videoId: string }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [selected, setSelected] = useState<number | null>(null);
+  const queryClient = useQueryClient();
+  const queryKey = ["results", videoId];
   const results = useQuery({
-    queryKey: ["results", videoId],
+    queryKey,
     queryFn: () => api.getResults(videoId),
     // A refetch could hand back a new video link and restart playback.
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     // But every visit asks again: the links expire, and a new analysis changes the results.
+    gcTime: 0,
+  });
+  useQuery({
+    queryKey: [...queryKey, "progress"],
+    queryFn: async () => {
+      const now = await api.getResults(videoId);
+      if (now.status !== "processing") {
+        queryClient.setQueryData<VideoResults>(queryKey, (shown) => finishedResults(shown, now));
+      }
+      return now.status;
+    },
+    enabled: results.data?.status === "processing",
+    refetchInterval: POLL_MS,
     gcTime: 0,
   });
 
@@ -44,7 +64,8 @@ export function Results({ videoId }: { videoId: string }) {
     );
   }
 
-  const { video_url, overlay_url, plays, status } = results.data;
+  // An older API may not send the overlay and the court at all.
+  const { video_url, overlay_url = null, topdown_url = null, plays, status } = results.data;
   const analyzing = status === "processing";
 
   const jumpTo = (index: number) => {
@@ -71,10 +92,11 @@ export function Results({ videoId }: { videoId: string }) {
       <div className="flex flex-col gap-3">
         {video_url ? (
           <AnnotatedVideo
+            videoId={videoId}
             src={video_url}
             renewSrc={async () => (await api.getResults(videoId)).video_url}
-            // An older API may not send the field at all.
-            overlayUrl={overlay_url ?? null}
+            overlayUrl={overlay_url}
+            topdownUrl={topdown_url}
             videoRef={videoRef}
             analyzing={analyzing}
           />
@@ -83,9 +105,23 @@ export function Results({ videoId }: { videoId: string }) {
             The video isn&apos;t available to play right now.
           </div>
         )}
-        {analyzing && plays.length > 0 && (
+        {video_url && !topdown_url && status === "done" && (
+          <div className="flex flex-col items-start gap-3 rounded-xl border border-dashed p-4">
+            <div className="flex flex-col gap-1">
+              <h2 className="font-medium">See this game from above</h2>
+              <p className="text-sm text-muted-foreground">
+                Mark a few spots of the court in the video, and everybody on the floor shows up as a
+                dot on a diagram that moves with the film.
+              </p>
+            </div>
+            <Link href={`/videos/${videoId}/court`} className={buttonVariants()}>
+              Set up the court
+            </Link>
+          </div>
+        )}
+        {analyzing && (
           <p className="text-sm text-muted-foreground">
-            This game is still being analyzed, so the list of plays may be incomplete.
+            We&apos;re still working on this game. What&apos;s new will show up here by itself.
           </p>
         )}
       </div>

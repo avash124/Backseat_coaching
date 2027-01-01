@@ -7,7 +7,9 @@ import cv2
 import numpy as np
 import pytest
 
-from tracking import pipeline
+from tracking import court_solve, pipeline
+from tracking.artifacts import write_json
+from tracking.calibration import Distortion, PlanarCamera
 from tracking.config import (
     DEFAULT_WEIGHTS,
     DecodeConfig,
@@ -15,10 +17,21 @@ from tracking.config import (
     PostprocessConfig,
     ShotConfig,
     TrackerConfig,
+    TrajectoryConfig,
 )
 from tracking.court import CourtConfig
+from tracking.court_model import court_spec
 from tracking.motion import CameraMotion
-from tracking.schemas import RawTracksArtifact, TracksArtifact
+from tracking.schemas import (
+    CourtGap,
+    CourtProblem,
+    CourtSolution,
+    RawTracksArtifact,
+    RegisteredFrame,
+    RegistrationArtifact,
+    TracksArtifact,
+    TrajectoriesArtifact,
+)
 
 NO_CLEANUP = PostprocessConfig(min_track_s=0, stitch_max_gap_s=0, interpolate_max_gap_s=0)
 
@@ -399,3 +412,217 @@ def test_camera_motion_is_cached_by_what_it_depends_on(panning_run, monkeypatch)
     monkeypatch.setattr(pipeline, "MOTION_VERSION", "klt-next")
     _, result = run(pan_correction=True, shots=0.9)
     assert not result["reused_tracking"] and len(measured) == 3
+
+
+# --- With a solved court ---
+
+COURT_SIZE = (128, 96)
+
+
+def seen_from_above(length_ft=84.0, shift=0.0, size=COURT_SIZE) -> CourtSolution:
+    """A court of one pixel per foot in the middle of the picture, or ``shift`` px to the right."""
+    width, height = size
+    G = np.array([[1, 0, width / 2 + shift], [0, 1, height / 2], [0, 0, 1]], float)
+    camera = PlanarCamera(G, Distortion.centered(width, height)).to_dict()
+    spec = court_spec("hs", length_ft)
+    return CourtSolution(
+        solver_version="court-solver-test",
+        court={**spec.to_dict(), "length_source": "measured"},
+        image_size=size,
+        camera_model="planar",
+        frame_params=(),
+        line_style="any",
+        keyframes=[{"timestamp_s": 0, "camera": camera, "alignment": 1}],
+    )
+
+
+def fake_register_video(video, detections, motion, solution, output, header, decode, config):
+    """Stands in for registration.py: the clicked camera everywhere, but lost from frame 30 on."""
+    assert CameraMotion.load(motion).frames
+    frames = [json.loads(line) for line in detections.open()]
+    times = [frame["timestamp_s"] for frame in frames]
+    artifact = RegistrationArtifact(
+        **header,
+        court=solution.court,
+        base_camera=solution.keyframes[0].camera,
+        frame_params=(),
+        gaps=[CourtGap(start_s=times[30], end_s=times[-1], reason="drifted")],
+        frames=[
+            RegisteredFrame(
+                frame_index=frame["frame_index"],
+                timestamp_s=frame["timestamp_s"],
+                params=() if i < 30 else None,
+            )
+            for i, frame in enumerate(frames)
+        ],
+    )
+    write_json(output, artifact.model_dump(mode="json"))
+    return {"mapped_fraction": 30 / len(frames), "frames": len(frames), "gaps": 1}
+
+
+class PlayerAndSpectator(FakeDetector):
+    """The court ends at y = 73; feet at 70, and at 90."""
+
+    def detect(self, image):
+        self.index += 1
+        x = 50 + self.index / 4
+        return np.array(
+            [[x, 30, x + 10, 70, 0.9, 0, 0.9, 0.2], [100, 50, 110, 90, 0.9, 0, 0.9, 0.2]],
+            np.float32,
+        )
+
+
+@pytest.fixture
+def court_run(tmp_path, monkeypatch):
+    video, weights = tmp_path / "game.mp4", tmp_path / "weights.pt"
+    times = [i / 30 for i in range(40)]
+    write_video(video, [np.zeros((96, 128, 3), np.uint8)] * 40, times)
+    weights.write_bytes(b"stub")
+    FakeDetector.starts = 0
+    monkeypatch.setattr(pipeline, "PersonDetector", PlayerAndSpectator)
+    calls = {"motion": 0, "court": 0, "trajectories": 0}
+
+    def counted(name, function):
+        def call(*args):
+            calls[name] += 1
+            return function(*args)
+
+        return call
+
+    for name, target, function in (
+        ("motion", "compute_camera_motion", pipeline.compute_camera_motion),
+        ("court", "register_video", fake_register_video),
+        ("trajectories", "compute_trajectories", pipeline.compute_trajectories),
+    ):
+        monkeypatch.setattr(pipeline, target, counted(name, function))
+
+    def run(solution=None, preview=False, **settings):
+        return pipeline.run_pipeline(
+            video,
+            weights,
+            tmp_path / "run",
+            tracker_config=TrackerConfig(min_hits=1),
+            postprocess_config=NO_CLEANUP,
+            preview=preview,
+            court_solution=solution,
+            **settings,
+        )
+
+    return run, tmp_path / "run", calls
+
+
+def test_a_solved_court_drops_spectators_and_places_players(court_run):
+    run, output, _ = court_run
+    result = run(seen_from_above(), preview=True)
+    raw = json.loads((output / "tracks_raw.json").read_text())["frames"]
+    # Where the court is lost, from frame 30 on, everybody stays. The tracker reports somebody new
+    # from their second frame on.
+    assert [len(frame["tracks"]) for frame in raw] == [1] * 31 + [2] * 9
+    assert json.loads((output / "track_stats.json").read_text())["outside_court_detections"] == 30
+
+    positions = TrajectoriesArtifact.model_validate_json(
+        (output / "trajectories.json").read_text()
+    )
+    [player] = positions.tracks
+    assert player.x_ft[0] == pytest.approx(55 - 64, abs=0.5)
+    feet = 70 - TrajectoryConfig().foot_height * 40  # above the bottom of a 40 px box
+    assert player.y_ft[0] == pytest.approx(feet - 48, abs=0.5)
+    assert result["court"]["length_ft"] == 84 and result["court"]["length_source"] == "measured"
+    assert 0 < result["court"]["mapped_fraction"] < 1
+    [gap] = result["court"]["gaps"]
+    assert gap == {
+        "start_s": pytest.approx(1.0, abs=1e-3),
+        "end_s": pytest.approx(39 / 30, abs=1e-3),
+        "reason": "drifted",
+    }
+    assert result["provenance"]["registration_version"]
+    assert result["provenance"]["court_solution_sha256"]
+
+    # The preview shows the lines while the court is mapped: here the left baseline.
+    with av.open(str(output / "annotated.mp4")) as preview:
+        pictures = [frame.to_ndarray(format="bgr24") for frame in preview.decode(video=0)]
+    line = [int(picture[60, 20:25, 1:].max()) for picture in pictures]
+    assert min(line[:30]) > 120 and max(line[30:]) < 40
+
+
+def test_a_new_calibration_reuses_detections_and_motion(court_run):
+    run, output, calls = court_run
+    run()  # The first analysis of a game has no court.
+    assert calls == {"motion": 0, "court": 0, "trajectories": 0}
+    before = {path.name for path in output.iterdir()}
+    run(seen_from_above())
+    made = {path.name for path in output.iterdir()} - before
+    assert {*pipeline.MOTION_FILES, *pipeline.COURT_FILES, *pipeline.TRAJECTORY_FILES} <= made
+    assert calls == {"motion": 1, "court": 1, "trajectories": 1}
+    again = run(seen_from_above())
+    assert again["reused_tracking"] and again["reused_postprocess"]
+    assert calls == {"motion": 1, "court": 1, "trajectories": 1}
+
+    moved = run(seen_from_above(shift=2))
+    assert moved["reused_detection"] and not moved["reused_tracking"]
+    assert calls == {"motion": 1, "court": 2, "trajectories": 2}
+    run(seen_from_above(length_ft=85.75))
+    assert calls == {"motion": 1, "court": 3, "trajectories": 3}
+    assert FakeDetector.starts == 1
+
+    # Back without a court: the spectator is tracked again.
+    result = run()
+    assert "court" not in result and "trajectories" not in result
+    raw = json.loads((output / "tracks_raw.json").read_text())["frames"]
+    assert [len(frame["tracks"]) for frame in raw] == [2] * 40
+
+
+@pytest.mark.parametrize("name", ["REGISTRATION_VERSION", "TRAJECTORY_VERSION"])
+def test_a_new_version_of_a_court_stage_runs_it_again(court_run, monkeypatch, name):
+    run, _, calls = court_run
+    run(seen_from_above())
+    monkeypatch.setattr(pipeline, name, "next")
+    result = run(seen_from_above())
+    mapped_again = name == "REGISTRATION_VERSION"
+    assert calls == {"motion": 1, "court": 1 + mapped_again, "trajectories": 2}
+    assert result["reused_detection"]
+
+
+def test_a_court_that_cannot_be_used_is_refused(court_run):
+    run, _, calls = court_run
+    outline = CourtConfig(polygon=((0, 0), (1, 0), (1, 1), (0, 1)))
+    with pytest.raises(ValueError, match="not both"):
+        run(seen_from_above(), court_config=outline)
+    with pytest.raises(ValueError, match="pictures"):
+        run(seen_from_above(size=(1920, 1080)))
+    assert calls["court"] == 0
+
+
+def test_saved_detections_are_recognized(sample_run):
+    video, weights, output, _, _ = sample_run
+    settings = DetectorConfig(device="cpu"), DecodeConfig()
+    assert not pipeline.detections_saved(video, weights, output, *settings)
+    pipeline.run_pipeline(video, weights, output, settings[0], decode_config=settings[1])
+    assert pipeline.detections_saved(video, weights, output, *settings)
+    # The device is part of the key too.
+    gpu = DetectorConfig(device="0")
+    assert not pipeline.detections_saved(video, weights, output, gpu, settings[1])
+    (output / "detections.jsonl").write_text("half of i")
+    assert not pipeline.detections_saved(video, weights, output, *settings)
+
+
+def test_the_command_line_takes_a_solution_or_clicks(tmp_path, monkeypatch):
+    solution = seen_from_above()
+    path = tmp_path / "court.json"
+    path.write_text(solution.model_dump_json())
+    assert pipeline.load_calibration(path, tmp_path / "unused.mp4") == solution
+
+    write_video(tmp_path / "game.mp4", [np.zeros((96, 128, 3), np.uint8)] * 4, [0, 0.1, 0.2, 0.3])
+    clicks = {
+        "schema_version": "court-clicks-1",
+        "level": "hs",
+        "image_size": COURT_SIZE,
+        "keyframes": [{"timestamp_s": 0.2, "landmarks": {"center": [64, 48]}}],
+    }
+    path.write_text(json.dumps(clicks))
+    problem = CourtProblem(code="too_few_landmarks", detail="1 of 6")
+    answers = [(solution, []), (None, [problem])]
+    monkeypatch.setattr(court_solve, "solve_court", lambda *_: answers.pop(0))
+    assert pipeline.load_calibration(path, tmp_path / "game.mp4") == solution
+    with pytest.raises(SystemExit, match="too_few_landmarks"):
+        pipeline.load_calibration(path, tmp_path / "game.mp4")

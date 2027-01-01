@@ -5,13 +5,18 @@ Run from backend: python -m tracking.pipeline --video clip.mp4 --output tracking
 Stages, each cached separately by a key over its inputs, settings, and version:
   detect       YOLO players + referees              detections.jsonl, video.json
   motion       camera movement, only with           camera_motion.json, motion_stats.json
-               --pan-correction
+               --pan-correction or --calibration
+  court        camera of every frame, only with     court_registration.json, court_stats.json
+               --calibration
   track        duplicate merge, court filter,       tracks_raw.json, track_stats.json,
                BoxMOT tracker reset at shot cuts    track_appearance.json
   postprocess  roles, backfill, stitching,          tracks.json, postprocess.json,
                interpolation, short-track removal   tracking_summary.json, annotated.mp4
+  trajectories positions on the court, only with    trajectories.json, topdown.json.gz,
+               --calibration                        trajectory_stats.json
 Changing postprocess settings reuses detections and raw tracks; changing tracker,
-court, or shot settings reuses detections. tracks.json keeps referee and
+court, or shot settings reuses detections. A new calibration also reuses the camera
+movement. tracks.json keeps referee and
 unknown-role tracks; filter boxes on role == "player" for players.
 Each output directory belongs to one run; do not write to it from concurrent jobs.
 """
@@ -35,26 +40,34 @@ from tracking.artifacts import (
     write_json,
 )
 from tracking.config import (
+    COURT_FILTER_MARGIN_FT,
     DECODE_VERSION,
     DEFAULT_WEIGHTS,
     DETECT_VERSION,
     MOTION_VERSION,
     POSTPROCESS_VERSION,
+    REGISTRATION_VERSION,
     SCHEMA_VERSION,
     TRACK_VERSION,
+    TRAJECTORY_VERSION,
     DecodeConfig,
     DetectorConfig,
     MotionConfig,
     PostprocessConfig,
+    RegistrationConfig,
     ShotConfig,
     TrackerConfig,
+    TrajectoryConfig,
 )
-from tracking.court import CourtConfig, CourtFilter
+from tracking.court import CourtConfig, CourtFilter, MappedCourtFilter, solve_clicks
 from tracking.decode import VideoReader
 from tracking.detect import PersonDetector, merge_duplicates
 from tracking.motion import CameraMotion, compute_camera_motion
 from tracking.postprocess import postprocess_tracks, proxy_metrics
+from tracking.registration import CourtRegistration, register_video
 from tracking.schemas import (
+    CourtClicks,
+    CourtSolution,
     RawFrameTracks,
     RawObservation,
     ShotCut,
@@ -62,6 +75,7 @@ from tracking.schemas import (
     VideoMetadata,
 )
 from tracking.shots import ShotDetector
+from tracking.topdown import TOPDOWN_SCHEMA_VERSION, write_topdown
 from tracking.track import (
     TRACKER_KINDS,
     AppearanceSummary,
@@ -71,11 +85,14 @@ from tracking.track import (
     reid_weights_path,
     uses_reid,
 )
+from tracking.trajectories import compute_trajectories
 from tracking.viz import PreviewWriter
 
 DETECT_FILES = ("detections.jsonl", "video.json")
 MOTION_FILES = ("camera_motion.json", "motion_stats.json")
 TRACK_FILES = ("tracks_raw.json", "track_stats.json", "track_appearance.json")
+COURT_FILES = ("court_registration.json", "court_stats.json")
+TRAJECTORY_FILES = ("trajectories.json", "topdown.json.gz", "trajectory_stats.json")
 POSTPROCESS_FILES = ("tracks.json", "postprocess.json", "tracking_summary.json")
 PREVIEW_FILE = "annotated.mp4"
 
@@ -171,6 +188,51 @@ def _motion(
     write_json(output / "motion_stats.json", stats)
 
 
+def _register(
+    video: Path,
+    output: Path,
+    solution: CourtSolution,
+    header: dict,
+    decode_config: DecodeConfig,
+    config: RegistrationConfig,
+):
+    started = perf_counter()
+    stats = register_video(
+        video,
+        output / "detections.jsonl",
+        output / "camera_motion.json",
+        solution,
+        output / "court_registration.json",
+        header,
+        decode_config,
+        config,
+    )
+    write_json(
+        output / "court_stats.json",
+        {**stats, "court_seconds": round(perf_counter() - started, 3)},
+    )
+
+
+def _trajectories(output: Path, header: dict, config: TrajectoryConfig):
+    started = perf_counter()
+    stats = compute_trajectories(
+        output / "tracks.json",
+        output / "court_registration.json",
+        output / "trajectories.json",
+        header,
+        config,
+    )
+    topdown = write_topdown(output / "trajectories.json", output / "topdown.json.gz")
+    write_json(
+        output / "trajectory_stats.json",
+        {
+            "trajectories": stats,
+            "topdown": topdown,
+            "trajectory_seconds": round(perf_counter() - started, 3),
+        },
+    )
+
+
 def _track(
     video: Path,
     output: Path,
@@ -180,6 +242,7 @@ def _track(
     detector_config: DetectorConfig,
     header: dict,
     court_config: CourtConfig | None,
+    registration: CourtRegistration | None,
     reid_weights: Path | None,
 ):
     started = perf_counter()
@@ -188,7 +251,11 @@ def _track(
     shots = ShotDetector(shot_config)
     appearance = AppearanceSummary()
     metadata = VideoMetadata.model_validate(header["video"])
-    court = CourtFilter(court_config, metadata.width, metadata.height) if court_config else None
+    court = None
+    if court_config is not None:
+        court = CourtFilter(court_config, metadata.width, metadata.height)
+    elif registration is not None:
+        court = MappedCourtFilter(registration, COURT_FILTER_MARGIN_FT)
     # Its chain restarts at the same cuts as the tracker: same frames, same shot settings.
     views = (
         CameraMotion.load(output / "camera_motion.json").cumulative_shift_zoom()
@@ -223,7 +290,7 @@ def _track(
             counts["duplicates"] += len(boxes) - len(merged_boxes)
             boxes = merged_boxes
             if court is not None:
-                inside = court.contains(boxes)
+                inside = court.contains(boxes, frame.index)
                 counts["outside"] += int((~inside).sum())
                 boxes, scores = boxes[inside], scores[inside]
             cut = shots.update(frame.index, frame.timestamp_s, frame.image)
@@ -279,6 +346,7 @@ def _postprocess(
     decode_config: DecodeConfig,
     header: dict,
     court_config: CourtConfig | None,
+    registration: CourtRegistration | None,
     preview: bool,
 ):
     started = perf_counter()
@@ -332,7 +400,9 @@ def _postprocess(
         with (
             VideoReader(video, decode_config) as reader,
             atomic_path(output / PREVIEW_FILE) as preview_path,
-            PreviewWriter(preview_path, artifact.video, decode_config.stride, court) as writer,
+            PreviewWriter(
+                preview_path, artifact.video, decode_config.stride, court, registration
+            ) as writer,
         ):
             for frame, tracked in zip(reader, artifact.frames, strict=True):
                 writer.write(frame.image, tracked, cut_at.get(frame.index))
@@ -377,6 +447,38 @@ def _postprocess(
     )
 
 
+def _detection_provenance(
+    video: Path, weights: Path, detector_config: DetectorConfig, decode_config: DecodeConfig
+) -> dict:
+    """Everything detections depend on: source/weights contents, versions, parameters, and
+    runtime packages. Its fingerprint is their cache key."""
+    runtime = {
+        name: version(name)
+        for name in ("ultralytics", "torch", "torchvision", "numpy", "opencv-python", "av")
+    }
+    return {
+        "video_sha256": sha256_file(video),
+        "weights_sha256": sha256_file(weights),
+        "decode_version": DECODE_VERSION,
+        "detect_version": DETECT_VERSION,
+        "decode": decode_config.model_dump(),
+        "detector": detector_config.model_dump(),
+        "detector_runtime": runtime,
+    }
+
+
+def detections_saved(
+    video: Path,
+    weights: Path,
+    output: Path,
+    detector_config: DetectorConfig,
+    decode_config: DecodeConfig,
+) -> bool:
+    """Whether run_pipeline with these settings would reuse the detections in ``output``."""
+    key = fingerprint(_detection_provenance(video, weights, detector_config, decode_config))
+    return stage_is_complete(output, "detect", key, DETECT_FILES)
+
+
 def run_pipeline(
     video: Path,
     weights: Path,
@@ -390,6 +492,7 @@ def run_pipeline(
     postprocess_config: PostprocessConfig | None = None,
     reid_weights: Path | None = None,
     preview: bool = True,
+    court_solution: CourtSolution | None = None,
 ) -> dict:
     detector_config = detector_config or DetectorConfig()
     tracker_config = tracker_config or TrackerConfig()
@@ -398,7 +501,9 @@ def run_pipeline(
     postprocess_config = postprocess_config or PostprocessConfig()
     if detector_config.confidence > tracker_config.track_threshold:
         raise ValueError("Detection confidence must be <= track_threshold")
-    if court_config is None:
+    if court_config is not None and court_solution is not None:
+        raise ValueError("Give a drawn court outline or a solved court, not both")
+    if court_config is None and court_solution is None:
         print("No court boundary supplied; off-court people can still be tracked.", flush=True)
     video, weights, output = Path(video).resolve(), Path(weights).resolve(), Path(output).resolve()
     for path in (video, weights):
@@ -408,14 +513,18 @@ def run_pipeline(
     artifacts = (
         *DETECT_FILES,
         *MOTION_FILES,
+        *COURT_FILES,
         *TRACK_FILES,
         *POSTPROCESS_FILES,
+        *TRAJECTORY_FILES,
         PREVIEW_FILE,
         "run.json",
         "detect.complete.json",
         "motion.complete.json",
+        "court.complete.json",
         "track.complete.json",
         "postprocess.complete.json",
+        "trajectories.complete.json",
     )
     if any(path == output / name for path in (video, weights) for name in artifacts):
         raise ValueError("Use an output directory that cannot overwrite an input file")
@@ -430,20 +539,7 @@ def run_pipeline(
     else:
         reid_weights = None
     output.mkdir(parents=True, exist_ok=True)
-    # Cache keys include source/weights contents, versions, parameters, and runtime packages.
-    runtime = {
-        name: version(name)
-        for name in ("ultralytics", "torch", "torchvision", "numpy", "opencv-python", "av")
-    }
-    provenance = {
-        "video_sha256": sha256_file(video),
-        "weights_sha256": sha256_file(weights),
-        "decode_version": DECODE_VERSION,
-        "detect_version": DETECT_VERSION,
-        "decode": decode_config.model_dump(),
-        "detector": detector_config.model_dump(),
-        "detector_runtime": runtime,
-    }
+    provenance = _detection_provenance(video, weights, detector_config, decode_config)
     detect_key = fingerprint(provenance)
     detect_cached = stage_is_complete(output, "detect", detect_key, DETECT_FILES)
     started = perf_counter()
@@ -456,7 +552,15 @@ def run_pipeline(
     detection_seconds = perf_counter() - started
     metadata = json.loads((output / "video.json").read_text(encoding="utf-8"))
     provenance["detections_sha256"] = sha256_file(output / "detections.jsonl")
-    if tracker_config.pan_correction:
+    video_size = (metadata["video"]["width"], metadata["video"]["height"])
+    if court_solution is not None and court_solution.image_size != video_size:
+        raise ValueError(
+            f"The court was solved on {court_solution.image_size} pictures, the film's are "
+            f"{video_size}"
+        )
+    motion_seconds = court_seconds = None
+    if tracker_config.pan_correction or court_solution is not None:
+        started = perf_counter()
         motion_config = MotionConfig()
         provenance.update(
             {
@@ -474,6 +578,33 @@ def run_pipeline(
         else:
             print("Reusing saved camera motion.", flush=True)
         provenance["camera_motion_sha256"] = sha256_file(output / "camera_motion.json")
+        motion_seconds = perf_counter() - started
+    registration = None
+    if court_solution is not None:
+        started = perf_counter()
+        registration_config = RegistrationConfig()
+        provenance.update(
+            {
+                "court_solver_version": court_solution.solver_version,
+                "court_solution_sha256": fingerprint(court_solution.model_dump(mode="json")),
+                "registration_version": REGISTRATION_VERSION,
+                "registration": registration_config.model_dump(),
+            }
+        )
+        court_key = fingerprint({"detect_key": detect_key, **provenance})
+        if not stage_is_complete(output, "court", court_key, COURT_FILES):
+            print("Mapping the court...", flush=True)
+            court_header = {"video": metadata["video"], "provenance": dict(provenance)}
+            _register(
+                video, output, court_solution, court_header, decode_config, registration_config
+            )
+            complete_stage(output, "court", court_key, COURT_FILES)
+        else:
+            print("Reusing the saved court mapping.", flush=True)
+        registration = CourtRegistration.load(output / "court_registration.json")
+        provenance["court_registration_sha256"] = sha256_file(output / "court_registration.json")
+        provenance["court_filter_margin_ft"] = COURT_FILTER_MARGIN_FT
+        court_seconds = perf_counter() - started
     provenance.update(
         {
             "track_version": TRACK_VERSION,
@@ -508,6 +639,7 @@ def run_pipeline(
             detector_config,
             raw_header,
             court_config,
+            registration,
             reid_weights,
         )
         complete_stage(output, "track", track_key, TRACK_FILES)
@@ -536,6 +668,7 @@ def run_pipeline(
             decode_config,
             {"provenance": provenance},
             court_config,
+            registration,
             preview,
         )
         complete_stage(output, "postprocess", postprocess_key, postprocess_files)
@@ -557,6 +690,44 @@ def run_pipeline(
         "postprocess_and_preview_seconds": perf_counter() - started,
         "provenance": provenance,
     }
+    if registration is not None:
+        started = perf_counter()
+        trajectory_config = TrajectoryConfig()
+        provenance.update(
+            {
+                "tracks_sha256": sha256_file(output / "tracks.json"),
+                "trajectory_version": TRAJECTORY_VERSION,
+                "trajectories": trajectory_config.model_dump(),
+                "topdown_schema_version": TOPDOWN_SCHEMA_VERSION,
+            }
+        )
+        trajectory_key = fingerprint({"postprocess_key": postprocess_key, **provenance})
+        if not stage_is_complete(output, "trajectories", trajectory_key, TRAJECTORY_FILES):
+            print("Placing everybody on the court...", flush=True)
+            header = {"video": metadata["video"], "provenance": dict(provenance)}
+            _trajectories(output, header, trajectory_config)
+            complete_stage(output, "trajectories", trajectory_key, TRAJECTORY_FILES)
+        else:
+            print("Reusing saved court positions.", flush=True)
+        topdown = json.loads((output / "trajectory_stats.json").read_text(encoding="utf-8"))[
+            "topdown"
+        ]
+        result.update(
+            {
+                "motion_seconds": motion_seconds,
+                "court_seconds": court_seconds,
+                "trajectory_seconds": perf_counter() - started,
+                "trajectories": str(output / "trajectories.json"),
+                "topdown": str(output / "topdown.json.gz"),
+                "topdown_raw_bytes": topdown["raw_bytes"],
+                "court": {
+                    "mapped_fraction": topdown["mapped_fraction"],
+                    "length_ft": court_solution.court.length_ft,
+                    "length_source": court_solution.court.length_source,
+                    "gaps": topdown["gaps"],
+                },
+            }
+        )
     write_json(output / "run.json", result)
     return result
 
@@ -616,6 +787,18 @@ def add_tracking_arguments(parser: argparse.ArgumentParser):
     parser.add_argument("--min-track-seconds", type=float, default=post.min_track_s)
 
 
+def load_calibration(path: Path, video: Path) -> CourtSolution:
+    """A solved court, or a coach's clicks, which are solved on the film first."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("schema_version") != "court-clicks-1":
+        return CourtSolution.model_validate(data)
+    solution, problems = solve_clicks(video, CourtClicks.model_validate(data))
+    if solution is None:
+        found = "\n".join(problem.model_dump_json(exclude_defaults=True) for problem in problems)
+        raise SystemExit(f"These clicks give no usable court:\n{found}")
+    return solution
+
+
 def tracking_configs(args) -> tuple[TrackerConfig, ShotConfig, PostprocessConfig]:
     return (
         TrackerConfig(
@@ -659,7 +842,11 @@ def main():
     parser.add_argument(
         "--batch-size", type=int, default=DetectorConfig().batch_size, help="Frames per YOLO pass"
     )
-    parser.add_argument("--court", type=Path, help="Court boundary JSON for a fixed-camera shot")
+    court = parser.add_mutually_exclusive_group()
+    court.add_argument("--court", type=Path, help="Court boundary JSON for a fixed-camera shot")
+    court.add_argument(
+        "--calibration", type=Path, help="CourtSolution or CourtClicks JSON; maps every frame"
+    )
     parser.add_argument("--stride", type=int, choices=(1, 2), default=1)
     parser.add_argument("--max-seconds", type=float)
     parser.add_argument("--max-frames", type=int)
@@ -687,6 +874,9 @@ def main():
         postprocess_config=postprocess_config,
         reid_weights=args.reid_path,
         preview=args.preview,
+        court_solution=(
+            load_calibration(args.calibration, args.video) if args.calibration else None
+        ),
     )
     print(json.dumps(result, indent=2))
 

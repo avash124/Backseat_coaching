@@ -46,6 +46,11 @@ from tracking.shots import ShotDetector
 
 IDENTITY = np.eye(3, dtype=np.float64)
 Box = tuple[float, float, float, float]
+FIRST_FOCAL = 1.5  # in picture widths, until the film shows better
+# Movements are a turn and a zoom unless a free homography is this many pixels closer.
+MAX_TURN_ERROR = 0.15
+# A broadcast graphic stays put in at least this share of the sampled camera movements.
+OVERLAY_SHARE = 0.7
 LK_PARAMS = {
     "winSize": (21, 21),
     "maxLevel": 3,
@@ -186,10 +191,13 @@ def track_and_fit(
     points: np.ndarray,
     config: MotionConfig,
     initial: np.ndarray | None = None,
-) -> tuple[np.ndarray | None, int]:
+    focal: float | None = None,
+) -> tuple[np.ndarray | None, int, tuple[float, float] | None]:
     """KLT ``points`` from ``source`` into ``target`` (both at estimation scale), keep
-    forward-backward consistent tracks, fit a RANSAC homography. ``initial`` holds
-    predicted target positions (for large keyframe-to-frame displacements)."""
+    forward-backward consistent tracks, fit a RANSAC homography, and to its inliers a camera
+    that turns and zooms. ``initial`` holds predicted target positions (for large
+    keyframe-to-frame displacements), ``focal`` the focal length of ``source`` if known.
+    Also returns the focal lengths of both pictures."""
     if initial is None:
         forward, status, _ = cv2.calcOpticalFlowPyrLK(source, target, points, None, **LK_PARAMS)
     else:
@@ -204,17 +212,71 @@ def track_and_fit(
     good = (status.reshape(-1) == 1) & (back_status.reshape(-1) == 1)
     good &= error < config.max_flow_error
     if int(good.sum()) < config.min_inliers:
-        return None, 0
+        return None, 0, None
     src, dst = points.reshape(-1, 2)[good], forward.reshape(-1, 2)[good]
     H, inlier_mask = cv2.findHomography(
         src, dst, cv2.RANSAC, config.ransac_threshold, maxIters=2000, confidence=0.995
     )
     if H is None or inlier_mask is None:
-        return None, 0
+        return None, 0, None
     inliers = int(inlier_mask.sum())
     if inliers < config.min_inliers or inliers < config.min_inlier_ratio * len(src):
-        return None, inliers
-    return H / H[2, 2], inliers
+        return None, inliers, None
+    H = H / H[2, 2]
+    kept = inlier_mask.ravel() > 0
+    src, dst = src[kept], dst[kept]
+    size = source.shape[1::-1]
+    turned, *focals = turn_and_zoom(src, dst, size, focal or FIRST_FOCAL * size[0])
+
+    def error(M):
+        return float(np.median(np.linalg.norm(apply_homography(M, src) - dst, axis=1)))
+
+    # A camera that also moves needs the free homography.
+    if error(turned) <= error(H) + MAX_TURN_ERROR:
+        H = turned
+    return H, inliers, (focals[0], focals[1])
+
+
+def turn_and_zoom(
+    src: np.ndarray, dst: np.ndarray, size: tuple[int, int], focal: float
+) -> tuple[np.ndarray, float, float]:
+    """The movement of a camera that only turns and zooms, fitted to tracked points.
+
+    Returns H and the focal lengths before and after, in pixels. ``focal`` is what is known of
+    the first; it decides as long as the camera hasn't turned far enough to show it.
+    """
+    centre = np.array(size) / 2
+    points = np.column_stack((np.asarray(src, np.float64) - centre, np.ones(len(src))))
+    target = (np.asarray(dst, np.float64) - centre).T
+    turn, before, after = np.eye(3), focal, focal
+    for _ in range(4):
+        rays = points / (before, before, 1.0)
+        X, Y, Z = turn @ rays.T
+        u, v = after * X / Z, after * Y / Z
+        rest = target - (u, v)
+        weight = 1 / np.maximum(1.0, np.hypot(*rest) / 0.5)  # Huber: a player counts little
+        # A longer lens before the turn: its rays are less steep, and the one after grows along.
+        dX, dY, dZ = turn[:, :2] @ -rays[:, :2].T
+        du = (after * dX - u * dZ) / Z + u
+        dv = (after * dY - v * dZ) / Z + v
+        J = np.hstack(
+            (
+                (-u * v / after, after + u * u / after, -v, du, u),
+                (-after - v * v / after, u * v / after, u, dv, v),
+            )
+        )
+        weighted = J * np.concatenate((weight, weight))
+        A, b = weighted @ J.T, weighted @ rest.ravel()
+        A[3, 3] += 100.0
+        b[3] += 100.0 * np.log(focal / before)
+        step = np.linalg.solve(A + 1e-9 * np.eye(5), b)
+        turn = cv2.Rodrigues(step[:3])[0] @ turn
+        before *= float(np.exp(np.clip(step[3], -0.3, 0.3)))
+        after *= float(np.exp(np.clip(step[3] + step[4], -0.3, 0.3)))
+    to_centre = np.array([[1, 0, -centre[0]], [0, 1, -centre[1]], [0, 0, 1.0]])
+    H = np.diag((after, after, 1.0)) @ turn @ np.diag((1 / before, 1 / before, 1.0))
+    H = np.linalg.inv(to_centre) @ H @ to_centre
+    return H / H[2, 2], before, after
 
 
 def estimate_motion(
@@ -237,7 +299,7 @@ def estimate_motion(
     points = find_features(prev_small, small_mask, config)
     if points is None:
         return failed()
-    H_small, inliers = track_and_fit(prev_small, small, points, config)
+    H_small, inliers, _ = track_and_fit(prev_small, small, points, config)
     if H_small is None:
         return failed(inliers)
     H = to_full_resolution(H_small, scale)
@@ -264,10 +326,13 @@ class KeyframeMotion:
         self.H_key_prev = IDENTITY.copy()
         self.last_step = IDENTITY.copy()
         self.keyframes = 0
+        # Focal lengths at estimation scale: the keyframe's, and that of the latest frame.
+        self.key_focal = self.focal = None
 
     def start(self, gray: np.ndarray, mask: np.ndarray | None = None):
         """Begin a chain (first frame or after a cut) with ``gray`` as the keyframe."""
         self.last_step = IDENTITY.copy()
+        self.focal = None
         self._rekey(gray, mask)
 
     def _rekey(self, gray: np.ndarray, mask: np.ndarray | None):
@@ -276,6 +341,7 @@ class KeyframeMotion:
         small_mask = None if mask is None else downscale(mask, scale, nearest=True)
         self.key_points = find_features(self.key_small, small_mask, self.config)
         self.H_key_prev = IDENTITY.copy()
+        self.key_focal = self.focal
         self.keyframes += 1
 
     def update(
@@ -298,8 +364,8 @@ class KeyframeMotion:
             small = downscale(gray, scale)
             predicted = self.last_step @ self.H_key_prev
             guess = apply_homography(to_small(predicted, scale), self.key_points.reshape(-1, 2))
-            H_small, inliers = track_and_fit(
-                self.key_small, small, self.key_points, config, initial=guess
+            H_small, inliers, focals = track_and_fit(
+                self.key_small, small, self.key_points, config, guess, self.key_focal
             )
             if H_small is not None:
                 H_key = to_full_resolution(H_small, scale)
@@ -308,6 +374,9 @@ class KeyframeMotion:
                 if plausible(step, width, height, config):
                     estimate = MotionEstimate(step, inliers, True)
                     self.H_key_prev = H_key
+                    # Half a picture to ten: beyond, the lens is not what the film shows.
+                    low, high = 0.5 * small.shape[1], 10.0 * small.shape[1]
+                    self.key_focal, self.focal = np.clip(focals, low, high).tolist()
                     if inliers < config.rekey_fraction * len(self.key_points):
                         self._rekey(gray, mask)
         if estimate is None:
@@ -338,8 +407,8 @@ def detect_static_overlays(gray_frames: Sequence[np.ndarray], config: MotionConf
     pans, so they bias motion estimates toward "no motion" and are not players.
     Gate: the camera must have clearly moved (phase correlation) between enough pairs
     of consecutive samples; a fixed camera returns no overlays, however much the
-    players or the gym lighting change. Then a pixel whose gray level barely varies
-    across all samples, on an edge, is overlay.
+    players or the gym lighting change. Then a pixel that most of those movements leave
+    alone, on an edge, is overlay. Not all of them: replays often go without it.
     """
     if len(gray_frames) < 3:
         return []
@@ -347,10 +416,11 @@ def detect_static_overlays(gray_frames: Sequence[np.ndarray], config: MotionConf
     scale = min(1.0, config.overlay_width / width)
     small_frames = [downscale(to_gray(frame), scale) for frame in gray_frames]
     stack = np.stack(small_frames).astype(np.float32)
-    moving = sum(_phase_shift(a, b) > config.overlay_min_pan_px for a, b in pairwise(stack))
-    if moving < max(2, config.overlay_min_moving_pairs * (len(stack) - 1)):
+    moved = [(a, b) for a, b in pairwise(stack) if _phase_shift(a, b) > config.overlay_min_pan_px]
+    if len(moved) < max(2, config.overlay_min_moving_pairs * (len(stack) - 1)):
         return []
-    static = stack.std(axis=0) < config.overlay_max_std
+    stays = sum((np.abs(a - b) < 1.5 * config.overlay_max_std).astype(int) for a, b in moved)
+    static = stays >= OVERLAY_SHARE * len(moved)
     # Overlays carry text/edges; flat static areas (letterbox bars) are skipped.
     edges = np.mean([cv2.Canny(small, 60, 160) > 0 for small in small_frames], axis=0)
     candidate = static & (edges > 0.2)
@@ -385,6 +455,7 @@ def sample_gray_frames(video: Path, count: int) -> list[np.ndarray]:
     # Titles that aren't UTF-8 don't matter here either (see decode.py).
     with av.open(str(video), metadata_errors="replace") as container:
         stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
         start = float((stream.start_time or 0) * stream.time_base)
         end = (
             start + float(stream.duration * stream.time_base)

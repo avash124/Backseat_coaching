@@ -1,4 +1,4 @@
-"""GET /jobs/{id}: how the analysis of a game is going.
+"""GET /jobs/{id}: how the analysis of a game, or the mapping of its court, is going.
 
 A poll also repairs what a crash or a lost webhook left undone: it launches a job that never
 started, and collects the result of one whose report never arrived.
@@ -35,6 +35,10 @@ FAILED = (
 BAD_FILE = (
     "We couldn't read this video. The file may be damaged or incomplete. Please export the game "
     "again as an MP4 and upload the new file."
+)
+COURT_FAILED = (
+    "We couldn't map the court this time. The game's earlier results are still there, and you can "
+    "start the mapping again from its court page."
 )
 MOVED_ON = "This attempt didn't work, but the game has another one. Open My games to see it."
 
@@ -104,7 +108,10 @@ def get_job(
         job, video = _owned_job(db, job_id, user)
     # job.error is for us. The coach needs to know what to do next.
     error, can_retry = None, job.can_retry
-    if job.status == "failed" and video.status != "failed":
+    if job.status == "failed" and job.kind == "court":
+        # Trying again from here would start the whole analysis, which costs far more.
+        error, can_retry = COURT_FAILED, False
+    elif job.status == "failed" and video.status != "failed":
         # It was analyzed again since, or an earlier result is still there. The browser's Back
         # button can lead here, and a retry would start another paid job for nothing.
         error, can_retry = MOVED_ON, False
@@ -114,6 +121,7 @@ def get_job(
         id=job.id,
         video_id=video.id,
         status=job.status,
+        kind=job.kind,
         pipeline_version=job.pipeline_version,
         error=error,
         can_retry=can_retry,

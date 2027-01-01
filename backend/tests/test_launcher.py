@@ -74,9 +74,10 @@ def before_the_reply(gpu, monkeypatch):
 
 
 def test_artifacts_match_what_the_job_publishes():
-    assert set(launcher.ARTIFACTS) == set(gpu_job.PUBLISHED)
-    gzipped = [n for n, h in launcher.ARTIFACTS.items() if h.get("Content-Encoding") == "gzip"]
-    assert gzipped == [gpu_job.GZIPPED]
+    assert set(launcher.COURT_ARTIFACTS) == set(gpu_job.COURT_FILES)
+    files = launcher.ARTIFACTS | launcher.COURT_ARTIFACTS
+    assert set(files) == set(gpu_job.PUBLISHED)
+    assert {n for n, h in files.items() if h.get("Content-Encoding") == "gzip"} == gpu_job.GZIPPED
 
 
 def test_the_job_accepts_the_request(db, gpu, video):
@@ -88,17 +89,20 @@ def test_the_job_accepts_the_request(db, gpu, video):
     links = {request.video_url: "host"}
     for upload in request.uploads.values():
         links[upload.url] = ";".join(sorted([*(h.lower() for h in upload.headers), "host"]))
-    assert launcher.URL_SECONDS > gpu_job.JOB_TIMEOUT_S
+    assert launcher.URL_SECONDS > max(gpu_job.JOB_TIMEOUT_S, gpu_job.MAP_TIMEOUT_S)
     for link, signed_headers in links.items():
         query = parse_qs(urlsplit(link).query)
         assert query["X-Amz-Expires"] == [str(launcher.URL_SECONDS)]
         assert query["X-Amz-SignedHeaders"] == [signed_headers]
 
 
-def test_the_default_settings_name_the_real_job():
+def test_the_names_are_those_of_the_real_jobs():
     defaults = {name: field.default for name, field in Settings.model_fields.items()}
     assert defaults["modal_app"] == gpu_job.app.name
-    assert defaults["modal_function"] in gpu_job.app.registered_functions
+    assert set(gpu_job.app.registered_functions) >= {
+        defaults["modal_function"], launcher.MAP_FUNCTION, launcher.CHECK_FUNCTION
+    }  # fmt: skip
+    assert launcher.STAGES_VOLUME == gpu_job.stages_volume.name
 
 
 # --- start_job and launch ---

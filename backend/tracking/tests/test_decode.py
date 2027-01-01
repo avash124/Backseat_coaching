@@ -1,17 +1,25 @@
 """VideoReader on what cameras, phones and bad copies really produce: films that are stored
-turned, that don't start at 0, or that can't be read."""
+turned, that don't start at 0, or that can't be read. read_frames_at on the same films, from disk
+and through a link."""
 
 import errno
+import http.server
+import re
 import struct
+import threading
+import traceback
+from fractions import Fraction
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import av
 import numpy as np
 import pytest
 
+from tracking import decode
 from tracking.config import DecodeConfig
-from tracking.decode import VideoReader
+from tracking.decode import VideoReader, film_span, read_frames_at
 from tracking.schemas import UnreadableVideo
 from tracking.tests.test_pipeline import write_video
 
@@ -208,3 +216,159 @@ def test_trouble_on_our_side_is_not_blamed_on_the_film(tmp_path, monkeypatch):
         monkeypatch.setattr(av, "open", Mock(side_effect=trouble))
         with pytest.raises(type(trouble)), VideoReader(tmp_path / "film.mp4", DecodeConfig()):
             pass
+
+
+# --- Single pictures ---
+
+
+@pytest.fixture
+def link():
+    """Puts bytes behind a signed link. `requests` are (first byte, last byte); `status` and
+    `cut` make the server fail."""
+    server = SimpleNamespace(film=b"", requests=[], status=[], cut=0)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers["Range"])
+            first, last = map(int, asked.groups())
+            server.requests.append((first, last))
+            body = server.film[first : last + 1]
+            status = server.status.pop(0) if server.status else 206
+            self.send_response(status)
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(server.film)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if server.cut:
+                server.cut -= 1
+                body = body[: len(body) // 2]
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+    server.url = f"http://127.0.0.1:{httpd.server_port}/film?X-Amz-Signature=do-not-leak"
+    yield server
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def film_like(kind: str, path):
+    """300 pictures, 20 levels of gray apart from their neighbors', with a keyframe every 48."""
+    rate, start, angle, codec = {
+        "mp4": (30, 0, 0, "libx264"),
+        "turned": (30, 0, 90, "libx264"),
+        "late": (30, 1.5, 0, "libx264"),
+        "webm": (59.94, 0, 0, "libvpx-vp9"),
+    }[kind]
+    path = path / ("film.webm" if kind == "webm" else "film.mp4")
+    times = [start + i / rate for i in range(300)]
+    images = [np.full((48, 64, 3), 20 + 20 * (i % 10), np.uint8) for i in range(300)]
+    for i, image in enumerate(images):
+        image[:24] = 20 + 20 * (i // 10 % 10)  # the top half counts the tens
+    if angle:
+        write_turned(path, images, times, angle)
+    else:
+        options = {"g": "48"}
+        if kind == "webm":
+            options |= {"deadline": "realtime", "cpu-used": "8"}
+        with av.open(str(path), "w") as container:
+            stream = container.add_stream(codec, rate=30, options=options)
+            stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+            stream.codec_context.time_base = Fraction(1, 90000)
+            for image, time in zip(images, times, strict=True):
+                frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+                frame.pts, frame.time_base = round(time * 90000), Fraction(1, 90000)
+                container.mux(stream.encode(frame))
+            container.mux(stream.encode())
+    return path
+
+
+@pytest.mark.parametrize("kind", ["mp4", "turned", "late", "webm"])
+def test_the_picture_on_screen_is_found_by_seeking(tmp_path, link, kind):
+    path = film_like(kind, tmp_path)
+    with VideoReader(path, DecodeConfig()) as reader:
+        frames = list(reader)
+    shown = [frame.timestamp_s for frame in frames]
+    # The times of pictures (exact, and rounded to ms as a browser may), and between two of them.
+    asked = {time: i for i, time in enumerate(shown) if i % 37 in (0, 1)}
+    asked |= {round(shown[i], 3): i for i in (47, 48, 49, 200, 299)}
+    asked |= {(shown[i] + shown[i + 1]) / 2: i for i in (0, 95, 96, 298)}
+    if kind == "late":
+        asked |= {0.0: 0, 1.2: 0}  # A browser shows the first picture until then.
+    link.film = path.read_bytes()
+    for source in (path, link.url):
+        images = read_frames_at(source, list(asked))
+        assert images.keys() == asked.keys()
+        for time, i in asked.items():
+            np.testing.assert_array_equal(images[time], frames[i].image, f"{time} is not {i}")
+        assert read_frames_at(source, [shown[-1] + 5]) == {}
+    start, end = film_span(link.url)
+    assert start == pytest.approx(shown[0], abs=0.01)
+    assert end == pytest.approx(shown[-1] + shown[1] - shown[0], abs=0.02)
+
+
+def test_only_the_needed_parts_of_a_film_are_downloaded(tmp_path, link, monkeypatch):
+    monkeypatch.setattr(decode, "_BLOCK", 4096)
+    noise = np.random.default_rng(0).integers(0, 255, (600, 32, 32, 3), np.uint8)
+    path = tmp_path / "film.mp4"
+    # The index is at the end, as a camera writes it.
+    write_video(path, noise, [i / 30 for i in range(600)])
+    link.film = path.read_bytes()
+    [image] = read_frames_at(link.url, [9.0]).values()
+    np.testing.assert_array_equal(image, read_frames_at(path, [9.0])[9.0])
+    asked = {first for first, _ in link.requests}
+    assert len(asked) == len(link.requests)  # nothing twice
+    assert len(asked) * 4096 < 0.7 * len(link.film)
+
+
+def test_a_film_index_can_lead_past_the_time():
+    """The first keyframe found is shown later than the time, so an earlier one is needed."""
+
+    sought = []
+
+    def pictures(_stream):
+        keyframe = 5.0 if sought[-1] > 3 else 2.0
+        return iter([SimpleNamespace(time=keyframe + i) for i in range(3)])
+
+    container = SimpleNamespace(
+        start_time=0,
+        duration=10 * av.time_base,
+        seek=lambda offset, stream: sought.append(offset),
+        decode=pictures,
+    )
+    frame = decode._frame_at(container, SimpleNamespace(start_time=0, time_base=1), 4.5)
+    assert frame.time == 4.0 and len(sought) > 1
+
+
+def test_a_broken_connection_is_tried_again(film, link, monkeypatch):
+    monkeypatch.setattr(decode.time, "sleep", lambda _: None)
+    link.film, link.status, link.cut = film, [503], 1
+    assert len(read_frames_at(link.url, [1.0])) == 1
+
+
+@pytest.mark.parametrize(
+    ("trouble", "error", "text"),
+    [
+        ("expired", RuntimeError, "403"),
+        ("no parts", RuntimeError, "parts of a file"),
+        ("cut", RuntimeError, "cut|IncompleteRead"),
+        ("garbage", UnreadableVideo, "Invalid data"),
+        ("sound", UnreadableVideo, "No video stream"),
+        ("damaged", UnreadableVideo, None),
+    ],
+)
+def test_errors_never_repeat_the_link(film, link, monkeypatch, capfd, trouble, error, text):
+    monkeypatch.setattr(decode.time, "sleep", lambda _: None)
+    link.film = {"garbage": garbage, "sound": only_sound, "damaged": damaged}.get(
+        trouble, lambda film: film
+    )(film)
+    link.status = {"expired": [403], "no parts": [200]}.get(trouble, [])
+    link.cut = decode._ATTEMPTS if trouble == "cut" else 0
+    with pytest.raises(error, match=text) as caught:
+        read_frames_at(link.url, [5.0, 9.9])
+    printed = capfd.readouterr()
+    shown = "".join(traceback.format_exception(caught.value))
+    for place in (shown, printed.out, printed.err):
+        assert "do-not-leak" not in place and "127.0.0.1" not in place

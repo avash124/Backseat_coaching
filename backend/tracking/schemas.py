@@ -349,3 +349,168 @@ class PossessionArtifact(ArtifactModel):
             if k and segment.start_frame_index <= self.segments[k - 1].end_frame_index:
                 raise ValueError("Segments must be ordered and disjoint")
         return self
+
+
+# --- Court mapping (M4): clicks -> solution -> registration -> trajectories --------------
+# Court feet, "left/right" and "near/far" are defined in court_model.py. Pixels are those of
+# the upright source picture. Times are the film's own, like a browser's video.currentTime.
+CourtLevel = Literal["hs", "ncaa", "nba"]
+# measured: fitted to this film's painted lines. standard: the level's rulebook length, because
+# the film doesn't show enough to measure it. given: the coach typed it in.
+LengthSource = Literal["measured", "standard", "given"]
+Pixel = tuple[float, float]
+
+
+class ClickedFrame(ArtifactModel):
+    timestamp_s: float = Field(ge=0)
+    landmarks: dict[str, Pixel] = Field(min_length=1)  # names: CourtSpec.landmarks()
+
+
+class CourtClicks(ArtifactModel):
+    """What the coach clicked. The level sets the painted lines (3-point arc, lane) and only the
+    usual length: high schools also play on 94 ft floors, and older gyms are shorter than 84."""
+
+    schema_version: Literal["court-clicks-1"] = "court-clicks-1"
+    level: CourtLevel
+    # None: measure it.
+    length_ft: float | None = Field(default=None, gt=60, le=100)
+    # The picture size the browser clicked in (videoWidth, videoHeight).
+    image_size: tuple[int, int]
+    keyframes: list[ClickedFrame] = Field(min_length=1, max_length=12)
+
+
+class CourtDimensions(ArtifactModel):
+    """CourtSpec.to_dict() and where the length comes from."""
+
+    level: CourtLevel
+    length_ft: float = Field(gt=60, le=100)
+    width_ft: float = Field(ge=30, le=60)
+    length_source: LengthSource
+    lane_width_ft: float
+    three_radius_ft: float
+    three_corner_ft: float
+    ft_line_from_baseline_ft: float
+    basket_from_baseline_ft: float
+    circle_radius_ft: float
+    restricted_radius_ft: float | None = None
+
+
+class SolvedFrame(ArtifactModel):
+    timestamp_s: float = Field(ge=0)
+    camera: dict  # calibration.camera_from_dict
+    # Share of the visible model lines that sit on painted lines, 0..1.
+    alignment: float = Field(ge=0, le=1)
+    # The clicks behind it; empty for a frame that a saved court was found in.
+    landmarks: dict[str, Pixel] = Field(default_factory=dict)
+
+
+class CourtSolution(ArtifactModel):
+    """A checked calibration: everything registration needs, and nothing that may be refused."""
+
+    schema_version: Literal["court-solution-1"] = "court-solution-1"
+    solver_version: str
+    court: CourtDimensions
+    image_size: tuple[int, int]
+    camera_model: Literal["planar", "panorama"]
+    # Camera parameters that may change from frame to frame; the others hold for the film.
+    frame_params: tuple[str, ...]
+    line_style: Literal["dark", "bright", "edge", "any"]
+    exclude_lines: tuple[str, ...] = ()
+    keyframes: list[SolvedFrame] = Field(min_length=1)
+
+
+CourtProblemCode = Literal[
+    "too_few_landmarks",  # fewer than 6 in every frame, or too few to fix the camera
+    "landmarks_bunched",  # nearly on one line, or in one small part of the picture
+    "landmark_misplaced",  # these landmarks disagree with the rest (mixed-up names, a slip)
+    "lines_do_not_fit",  # the projected court misses the painted lines
+    "wrong_level",  # another level's lines fit as well or better
+    "frame_not_found",  # the film has no picture at this time, or of another size
+    "saved_court_not_found",  # the saved camera doesn't fit this film
+]
+
+
+class CourtProblem(ArtifactModel):
+    code: CourtProblemCode
+    timestamp_s: float | None = None
+    landmarks: list[str] = Field(default_factory=list)
+    detail: str = ""  # technical, for us; the website has its own words for each code
+    better_level: CourtLevel | None = None  # with wrong_level: whose fit clearly better
+    # With lines_do_not_fit: measured, unlike the typed one; with none typed, only roughly.
+    better_length_ft: float | None = None
+
+
+class PreviewLine(ArtifactModel):
+    name: str
+    points: list[Pixel]
+
+
+class PreviewFrame(ArtifactModel):
+    """The solved court drawn into one keyframe, for the coach to judge by eye."""
+
+    timestamp_s: float = Field(ge=0)
+    lines: list[PreviewLine]
+
+
+class RegisteredFrame(ArtifactModel):
+    frame_index: int = Field(ge=0)
+    timestamp_s: float = Field(ge=0)
+    # Values of the artifact's frame_params, put into its base camera with with_vector().
+    # None where the court is lost: never guess a position from such a frame.
+    params: tuple[float, ...] | None
+    # Measured on frames that were snapped to the painted lines, else None.
+    alignment: float | None = Field(default=None, ge=0, le=1)
+
+
+GapReason = Literal["no_court_in_view", "drifted", "other_view"]
+
+
+class CourtGap(ArtifactModel):
+    """A stretch without court mapping. ``drifted`` is one a new click could repair."""
+
+    start_s: float = Field(ge=0)
+    end_s: float = Field(ge=0)
+    reason: GapReason
+
+
+class RegistrationArtifact(ArtifactModel):
+    """court_registration.json: the camera of every processed frame."""
+
+    schema_version: Literal["registration-1"] = "registration-1"
+    video: VideoMetadata
+    provenance: dict
+    court: CourtDimensions
+    base_camera: dict
+    frame_params: tuple[str, ...]
+    gaps: list[CourtGap] = Field(default_factory=list)
+    frames: list[RegisteredFrame]
+
+
+class TrajectoryTrack(ArtifactModel):
+    """One track on the shared time grid. Lists start at grid step ``start`` and are equally
+    long; None where the player has no trustworthy position at that moment."""
+
+    track_id: int = Field(ge=0)
+    role: Role
+    start: int = Field(ge=0)
+    x_ft: list[float | None]
+    y_ft: list[float | None]
+    # Normalized court space, the same for every level and length (court_model.py).
+    u: list[float | None]
+    v: list[float | None]
+    # False where the box behind the position was filled in rather than detected.
+    observed: list[bool]
+
+
+class TrajectoriesArtifact(ArtifactModel):
+    """trajectories.json: where everybody stood, ``rate_hz`` times a second."""
+
+    schema_version: Literal["trajectories-1"] = "trajectories-1"
+    video: VideoMetadata
+    provenance: dict
+    court: CourtDimensions
+    rate_hz: float = Field(gt=0)
+    t: list[float]
+    mapped: list[bool]  # whether the court was mapped at t
+    gaps: list[CourtGap] = Field(default_factory=list)
+    tracks: list[TrajectoryTrack]

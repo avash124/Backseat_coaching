@@ -1,5 +1,7 @@
 """A silent H.264 debug preview; product overlays will use tracks.json directly.
 
+The court is drawn in yellow: the outline given by hand, or the lines where the mapping has them.
+
 Players get a per-ID color. Referees are drawn in magenta and labeled REF;
 unknown-role tracks in gray with a ``?``. Interpolated (observed=false) boxes use
 a thin outline and the label ``interp``. The frame where a shot cut was detected
@@ -13,7 +15,9 @@ import av
 import cv2
 import numpy as np
 
+from tracking.calibration import draw_court
 from tracking.court import CourtFilter
+from tracking.registration import CourtRegistration
 from tracking.schemas import FrameTracks, ShotCut, VideoMetadata
 
 ROLE_COLORS = {"referee": (255, 0, 255), "unknown": (160, 160, 160)}
@@ -28,9 +32,15 @@ def track_color(track_id: int, role: str | None) -> tuple[int, int, int]:
 
 class PreviewWriter:
     def __init__(
-        self, path: Path, video: VideoMetadata, stride: int, court: CourtFilter | None = None
+        self,
+        path: Path,
+        video: VideoMetadata,
+        stride: int,
+        court: CourtFilter | None = None,
+        registration: CourtRegistration | None = None,
     ):
         self.court = court
+        self.registration = registration
         self.container = av.open(
             str(path), mode="w", format="mp4", options={"movflags": "+faststart"}
         )
@@ -53,6 +63,10 @@ class PreviewWriter:
             cv2.polylines(
                 overlay, [np.rint(self.court.polygon).astype(np.int32)], True, (0, 220, 255), 2
             )
+        if self.registration is not None:
+            camera = self.registration.camera(tracks.frame_index)
+            if camera is not None:
+                overlay = draw_court(overlay, camera, self.registration.spec, (0, 220, 255), 2)
         for track in tracks.tracks:
             x1, y1, x2, y2 = (round(value) for value in track.bbox_xyxy)
             color = track_color(track.track_id, track.role)

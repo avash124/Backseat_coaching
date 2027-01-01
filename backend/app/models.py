@@ -66,6 +66,13 @@ class Job(Base):
     video_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("videos.id", ondelete="CASCADE"), index=True
     )
+    # analysis: finds and tracks the people, on a GPU, and maps the court if one is set up.
+    # court: only maps the court of a game that was analyzed before.
+    kind: Mapped[str] = mapped_column(String, default="analysis", server_default="analysis")
+    # The court it maps, or None if the game has none.
+    calibration_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("calibrations.id", ondelete="SET NULL"), index=True
+    )
     # queued -> processing -> done | failed
     status: Mapped[str] = mapped_column(String, default="queued", index=True)
     # The stage versions that ran; unknown until the job reports back.
@@ -87,6 +94,59 @@ class Job(Base):
     def can_retry(self) -> bool:
         """It failed, but analyzing the same film again could work."""
         return self.status == "failed" and not (self.error or "").startswith(UNREADABLE)
+
+
+class SavedCourt(Base):
+    """A gym and its fixed camera, kept so that the coach's next game there needs no clicks.
+
+    It outlives the game it comes from. It holds numbers only, no pictures.
+    """
+
+    __tablename__ = "saved_courts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String)
+    level: Mapped[str] = mapped_column(String)
+    length_ft: Mapped[float] = mapped_column()
+    solution: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Calibration(Base):
+    """One attempt to work out from the coach's clicks where the court is in a video.
+
+    Whether the game is mapped with it follows from the jobs (launcher.applied_calibration).
+    """
+
+    __tablename__ = "calibrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    video_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("videos.id", ondelete="CASCADE"), index=True
+    )
+    # checking -> ready | rejected | failed
+    status: Mapped[str] = mapped_column(String, default="checking")
+    # Technical detail for us, as in Job.
+    error: Mapped[str | None] = mapped_column(String)
+    # level, length_ft, image_size and keyframes, as the coach sent them. The keyframes can be
+    # empty if saved_court_id is set.
+    clicks: Mapped[dict] = mapped_column(JSONB)
+    saved_court_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("saved_courts.id", ondelete="SET NULL"), index=True
+    )
+    # CourtSolution in tracking/schemas.py. It goes back to the jobs as it came, and never to a
+    # browser. A calibration that is ready has one, and it doesn't change any more.
+    solution: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    problems: Mapped[list] = mapped_column(JSONB, default=list)
+    preview: Mapped[list] = mapped_column(JSONB, default=list)
+    # How much of the game was mapped with it: {"mapped_fraction", "gaps"}.
+    mapping: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    modal_call_id: Mapped[str | None] = mapped_column(String)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Artifact(Base):
